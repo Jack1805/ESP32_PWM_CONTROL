@@ -9,7 +9,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
-from PyQt6.QtCore import QPointF, QRectF, QSize, Qt, QThread, QTimer, pyqtSignal
+from PyQt6.QtCore import QPoint, QPointF, QRect, QRectF, QSize, Qt, QThread, QTimer, pyqtSignal
 from PyQt6.QtGui import QColor, QPainter, QPainterPath, QPen
 from PyQt6.QtWidgets import (
     QAbstractItemView,
@@ -24,6 +24,7 @@ from PyQt6.QtWidgets import (
     QHBoxLayout,
     QHeaderView,
     QLabel,
+    QLayoutItem,
     QLineEdit,
     QMainWindow,
     QMessageBox,
@@ -42,17 +43,25 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from ble_client import BLEClient
+from ble_client import BLEClient, CHAR_UUID
+from serial_client import SerialClient
 
 PWM_PINS = (5, 6, 7)
+GPIO_OUTPUT_PINS = (1, 3, 4, 10)
 MIN_FREQUENCY = 80
 MAX_FREQUENCY = 120
 MIN_DUTY = 0.0
 MAX_DUTY = 100.0
 DUTY_STEP = 0.1
 PWM_FLAG_OUTPUT_INVERT = 0x01
+GPIO_CMD_TYPE = 0x30
+
+TRANSPORT_BLE = "ble"
+TRANSPORT_USB = "usb"
 
 AUTO_APPLY_DEBOUNCE_MS = 350
+USB_HANDSHAKE_TIMEOUT_MS = 4000
+USB_HANDSHAKE_RETRY_MS = 500
 SCRIPT_DEFAULT_DURATION_MS = 1000
 SCRIPT_MAX_LOOP_COUNT = 999
 
@@ -95,6 +104,97 @@ class ScriptStep:
     note: str = ""
 
 
+class FlowLayout(QLayout):
+    """A lightweight wrapping layout for responsive button rows."""
+
+    def __init__(
+        self,
+        parent: Optional[QWidget] = None,
+        *,
+        margin: int = 0,
+        horizontal_spacing: int = 8,
+        vertical_spacing: int = 8,
+    ):
+        super().__init__(parent)
+        self._items: list[QLayoutItem] = []
+        self._horizontal_spacing = horizontal_spacing
+        self._vertical_spacing = vertical_spacing
+        self.setContentsMargins(margin, margin, margin, margin)
+
+    def __del__(self):
+        while self.takeAt(0) is not None:
+            pass
+
+    def addItem(self, item: QLayoutItem):
+        self._items.append(item)
+
+    def count(self) -> int:
+        return len(self._items)
+
+    def itemAt(self, index: int) -> Optional[QLayoutItem]:
+        if 0 <= index < len(self._items):
+            return self._items[index]
+        return None
+
+    def takeAt(self, index: int) -> Optional[QLayoutItem]:
+        if 0 <= index < len(self._items):
+            return self._items.pop(index)
+        return None
+
+    def expandingDirections(self):
+        return Qt.Orientation(0)
+
+    def hasHeightForWidth(self) -> bool:
+        return True
+
+    def heightForWidth(self, width: int) -> int:
+        return self._do_layout(QRect(0, 0, width, 0), test_only=True)
+
+    def setGeometry(self, rect: QRect):
+        super().setGeometry(rect)
+        self._do_layout(rect, test_only=False)
+
+    def sizeHint(self) -> QSize:
+        return self.minimumSize()
+
+    def minimumSize(self) -> QSize:
+        size = QSize()
+        for item in self._items:
+            size = size.expandedTo(item.minimumSize())
+
+        margins = self.contentsMargins()
+        size += QSize(margins.left() + margins.right(), margins.top() + margins.bottom())
+        return size
+
+    def _do_layout(self, rect: QRect, *, test_only: bool) -> int:
+        margins = self.contentsMargins()
+        effective_rect = rect.adjusted(margins.left(), margins.top(), -margins.right(), -margins.bottom())
+        x = effective_rect.x()
+        y = effective_rect.y()
+        line_height = 0
+
+        for item in self._items:
+            hint = item.sizeHint()
+            space_x = self._horizontal_spacing
+            space_y = self._vertical_spacing
+            next_x = x + hint.width() + space_x
+
+            if line_height > 0 and next_x - space_x > effective_rect.right() + 1:
+                x = effective_rect.x()
+                y += line_height + space_y
+                next_x = x + hint.width() + space_x
+                line_height = 0
+
+            if not test_only:
+                item.setGeometry(QRect(QPoint(x, y), hint))
+
+            x = next_x
+            line_height = max(line_height, hint.height())
+
+        used_height = y + line_height - rect.y() + margins.bottom()
+        return max(0, used_height)
+
+
 class AsyncWorker(QThread):
     """Run one coroutine in its own event loop."""
 
@@ -121,6 +221,63 @@ class AsyncWorker(QThread):
                 pass
             asyncio.set_event_loop(None)
             loop.close()
+
+
+class ToggleSwitch(QCheckBox):
+    """A compact, painted ON/OFF switch for latched GPIO output control."""
+
+    def __init__(self, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setText("")
+        self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+
+    def sizeHint(self) -> QSize:
+        return QSize(64, 34)
+
+    def minimumSizeHint(self) -> QSize:
+        return self.sizeHint()
+
+    def hitButton(self, pos: QPoint) -> bool:
+        return self.contentsRect().contains(pos)
+
+    def paintEvent(self, _event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+        track_rect = QRectF(self.rect()).adjusted(1.5, 4.0, -1.5, -4.0)
+        radius = track_rect.height() / 2.0
+        checked = self.isChecked()
+        enabled = self.isEnabled()
+
+        if enabled and checked:
+            track_color = QColor(COLOR_SUCCESS)
+            border_color = QColor(COLOR_SUCCESS)
+            handle_color = QColor("#ffffff")
+        elif enabled:
+            track_color = QColor("#253346")
+            border_color = QColor("#3a4a60")
+            handle_color = QColor("#dbe7f4")
+        else:
+            track_color = QColor("#2b3442")
+            border_color = QColor("#475569")
+            handle_color = QColor("#94a3b8")
+
+        painter.setPen(QPen(border_color, 1.4))
+        painter.setBrush(track_color)
+        painter.drawRoundedRect(track_rect, radius, radius)
+
+        handle_margin = 4.0
+        handle_size = track_rect.height() - handle_margin * 2.0
+        handle_x = (
+            track_rect.right() - handle_margin - handle_size
+            if checked
+            else track_rect.left() + handle_margin
+        )
+        handle_rect = QRectF(handle_x, track_rect.top() + handle_margin, handle_size, handle_size)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(handle_color)
+        painter.drawEllipse(handle_rect)
 
 
 class BLEScanThread(QThread):
@@ -294,6 +451,8 @@ class PwmChannelEditor(QFrame):
         self.pin = pin
         self._color = color
         self._frequency = 100
+        self._default_quick_presets = (0.0, 50.0, 100.0)
+        self._custom_quick_presets: list[float] = []
         self._build_ui()
         self._update_metrics()
 
@@ -333,19 +492,37 @@ class PwmChannelEditor(QFrame):
         self.duty_spin.setRange(MIN_DUTY, MAX_DUTY)
         self.duty_spin.setSingleStep(DUTY_STEP)
         self.duty_spin.setDecimals(1)
-        self.duty_spin.setMinimumWidth(88)
+        self.duty_spin.setKeyboardTracking(False)
+        self.duty_spin.setMinimumWidth(104)
         self.duty_spin.valueChanged.connect(self._on_spin_changed)
         duty_row.addWidget(self.duty_spin)
         layout.addLayout(duty_row)
 
-        quick_row = QHBoxLayout()
-        for label, duty in (("0%", 0.0), ("50%", 50.0), ("100%", 100.0)):
-            button = QPushButton(label)
-            button.setProperty("compact", True)
-            button.clicked.connect(lambda _checked=False, value=duty: self.set_duty(value, emit_change=True))
-            quick_row.addWidget(button)
-        quick_row.addStretch()
-        layout.addLayout(quick_row)
+        quick_label = QLabel("Quick Apply")
+        layout.addWidget(quick_label)
+
+        quick_actions_widget = QWidget()
+        quick_actions = FlowLayout(quick_actions_widget, margin=0, horizontal_spacing=8, vertical_spacing=8)
+        self.add_preset_btn = QPushButton("Add Current")
+        self.add_preset_btn.setProperty("compact", True)
+        self.add_preset_btn.clicked.connect(self.add_current_preset)
+        quick_actions.addWidget(self.add_preset_btn)
+
+        self.remove_preset_btn = QPushButton("Remove Current")
+        self.remove_preset_btn.setProperty("compact", True)
+        self.remove_preset_btn.clicked.connect(self.remove_current_preset)
+        quick_actions.addWidget(self.remove_preset_btn)
+
+        self.clear_presets_btn = QPushButton("Clear Added")
+        self.clear_presets_btn.setProperty("compact", True)
+        self.clear_presets_btn.clicked.connect(self.clear_custom_presets)
+        quick_actions.addWidget(self.clear_presets_btn)
+        layout.addWidget(quick_actions_widget)
+
+        self.quick_preset_widget = QWidget()
+        self.quick_preset_layout = FlowLayout(self.quick_preset_widget, margin=0, horizontal_spacing=8, vertical_spacing=8)
+        layout.addWidget(self.quick_preset_widget)
+        self._rebuild_quick_presets()
 
         self.metrics_label = QLabel()
         self.metrics_label.setWordWrap(True)
@@ -364,6 +541,69 @@ class PwmChannelEditor(QFrame):
     def _emit_changed(self):
         self._update_metrics()
         self.changed.emit()
+
+    def _clear_layout(self, layout: QLayout):
+        while layout.count():
+            item = layout.takeAt(0)
+            if item is None:
+                continue
+            widget = item.widget()
+            if widget is not None:
+                widget.deleteLater()
+
+    @staticmethod
+    def _format_preset_label(duty: float) -> str:
+        return f"{int(duty)}%" if float(duty).is_integer() else f"{duty:.1f}%"
+
+    def _create_quick_preset_button(self, duty: float):
+        button = QPushButton(self._format_preset_label(duty))
+        button.setProperty("compact", True)
+        button.clicked.connect(lambda _checked=False, value=duty: self.set_duty(value, emit_change=True))
+        self.quick_preset_layout.addWidget(button)
+
+    def _rebuild_quick_presets(self):
+        self._clear_layout(self.quick_preset_layout)
+        all_presets = sorted(set(self._default_quick_presets).union(self._custom_quick_presets))
+        for duty in all_presets:
+            self._create_quick_preset_button(duty)
+        self._sync_preset_action_buttons()
+
+    def commit_pending_text(self):
+        self.duty_spin.interpretText()
+
+    def _current_duty_value(self) -> float:
+        self.commit_pending_text()
+        return round(self.duty_spin.value(), 1)
+
+    def _sync_preset_action_buttons(self):
+        current_value = self._current_duty_value()
+        can_remove = current_value in self._custom_quick_presets
+        self.remove_preset_btn.setEnabled(can_remove)
+        self.clear_presets_btn.setEnabled(bool(self._custom_quick_presets))
+
+    def add_current_preset(self):
+        duty = self._current_duty_value()
+        if duty in self._default_quick_presets or duty in self._custom_quick_presets:
+            self._sync_preset_action_buttons()
+            return
+        self._custom_quick_presets.append(duty)
+        self._custom_quick_presets.sort()
+        self._rebuild_quick_presets()
+
+    def remove_current_preset(self):
+        duty = self._current_duty_value()
+        if duty not in self._custom_quick_presets:
+            self._sync_preset_action_buttons()
+            return
+        self._custom_quick_presets.remove(duty)
+        self._rebuild_quick_presets()
+
+    def clear_custom_presets(self):
+        if not self._custom_quick_presets:
+            self._sync_preset_action_buttons()
+            return
+        self._custom_quick_presets.clear()
+        self._rebuild_quick_presets()
 
     def set_frequency(self, frequency: int):
         self._frequency = frequency
@@ -384,6 +624,7 @@ class PwmChannelEditor(QFrame):
             self.duty_spin.blockSignals(False)
 
         self._update_metrics()
+        self._sync_preset_action_buttons()
         if emit_change:
             self.changed.emit()
 
@@ -401,7 +642,9 @@ class PwmChannelEditor(QFrame):
         self.set_duty(duty, emit_change=False)
         self.set_inverted(inverted, emit_change=False)
 
-    def config(self) -> ChannelConfig:
+    def config(self, *, commit_pending_text: bool = False) -> ChannelConfig:
+        if commit_pending_text:
+            self.commit_pending_text()
         return ChannelConfig(
             pin=self.pin,
             duty=round(self.duty_spin.value(), 1),
@@ -420,28 +663,118 @@ class PwmChannelEditor(QFrame):
         )
 
 
+class GpioPinEditor(QFrame):
+    """One row of latched switch controls for a managed GPIO output."""
+
+    level_change_requested = pyqtSignal(int, bool)
+
+    def __init__(self, pin: int, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.pin = pin
+        self._level: Optional[bool] = None
+        self._pending = False
+        self._transport_enabled = False
+        self.setObjectName(f"channelEditorGpio{pin}")
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(14, 12, 14, 12)
+        layout.setSpacing(10)
+
+        self.pin_label = QLabel(f"GPIO{pin}")
+        self.pin_label.setStyleSheet("font-size: 15px; font-weight: 700;")
+        layout.addWidget(self.pin_label)
+
+        self.state_label = QLabel("Unknown")
+        self.state_label.setMinimumWidth(112)
+        self.state_label.setStyleSheet(f"color: {COLOR_TEXT_MUTED}; font-weight: 700;")
+        layout.addWidget(self.state_label)
+
+        self.note_label = QLabel("Latched digital output. Holds the last commanded state.")
+        self.note_label.setWordWrap(True)
+        self.note_label.setStyleSheet(f"color: {COLOR_TEXT_MUTED};")
+        layout.addWidget(self.note_label, 1)
+
+        self.switch = ToggleSwitch(self)
+        self.switch.toggled.connect(self._on_switch_toggled)
+        layout.addWidget(self.switch, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+
+        self.set_transport_enabled(False)
+        self.set_level(None)
+
+    def _on_switch_toggled(self, checked: bool):
+        self.level_change_requested.emit(self.pin, checked)
+
+    def set_transport_enabled(self, enabled: bool):
+        self._transport_enabled = enabled
+        self.switch.setEnabled(enabled and not self._pending)
+
+    def set_pending(self, pending: bool):
+        self._pending = pending
+        self.switch.setEnabled(self._transport_enabled and not pending)
+        self._refresh_state_label()
+
+    def set_level(self, level: Optional[bool]):
+        self._level = level
+        self.switch.blockSignals(True)
+        self.switch.setChecked(bool(level))
+        self.switch.blockSignals(False)
+        self._refresh_state_label()
+
+    def _refresh_state_label(self):
+        if self._pending:
+            target_state = "ON" if self.switch.isChecked() else "OFF"
+            self.state_label.setText(f"Applying {target_state}")
+            self.state_label.setStyleSheet(f"color: {COLOR_WARNING}; font-weight: 800;")
+            return
+
+        if self._level is None:
+            self.state_label.setText("Unknown")
+            self.state_label.setStyleSheet(f"color: {COLOR_TEXT_MUTED}; font-weight: 700;")
+        elif self._level:
+            self.state_label.setText("ON")
+            self.state_label.setStyleSheet(f"color: {COLOR_SUCCESS}; font-weight: 800;")
+        else:
+            self.state_label.setText("OFF")
+            self.state_label.setStyleSheet(f"color: {COLOR_TEXT_MUTED}; font-weight: 700;")
+
+
 class BLEControllerApp(QMainWindow):
     """Main window for scanning, connecting, and controlling PWM."""
 
-    notification_received = pyqtSignal(bytes)
+    notification_received = pyqtSignal(str, bytes)
 
     def __init__(self):
         super().__init__()
         self.ble_client = BLEClient()
+        self.serial_client = SerialClient()
         self.scan_thread: Optional[BLEScanThread] = None
         self._workers = set()
         self._scan_results: list[dict] = []
         self._selected_device_info: Optional[dict] = None
+        self._serial_scan_results: list[dict] = []
+        self._selected_serial_info: Optional[dict] = None
+        self.connected_characteristics: list[dict] = []
+        self._default_pwm_endpoint_available = True
+        self.active_transport: Optional[str] = None
+        self._usb_handshake_confirmed = False
 
         self._suspend_pwm_change_events = False
         self.last_applied_state: Optional[PwmState] = None
         self.last_applied_at: Optional[datetime] = None
         self._apply_in_flight = False
         self._apply_retry_requested = False
+        self.gpio_levels: dict[int, Optional[bool]] = {pin: None for pin in GPIO_OUTPUT_PINS}
 
         self._auto_apply_timer = QTimer(self)
         self._auto_apply_timer.setSingleShot(True)
         self._auto_apply_timer.timeout.connect(self._auto_apply_if_needed)
+        self._usb_handshake_timer = QTimer(self)
+        self._usb_handshake_timer.setSingleShot(True)
+        self._usb_handshake_timer.timeout.connect(self._on_usb_handshake_timeout)
+        self._usb_handshake_retry_timer = QTimer(self)
+        self._usb_handshake_retry_timer.setInterval(USB_HANDSHAKE_RETRY_MS)
+        self._usb_handshake_retry_timer.timeout.connect(self._send_usb_handshake_commands)
 
         self.script_steps: list[ScriptStep] = []
         self.script_running = False
@@ -453,7 +786,7 @@ class BLEControllerApp(QMainWindow):
         self._script_timer.setSingleShot(True)
         self._script_timer.timeout.connect(self._advance_script_step)
 
-        self.setWindowTitle("ESP32-C3 PWM Studio")
+        self.setWindowTitle("BLE Command + PWM Studio")
         self.resize(1480, 900)
 
         self.notification_received.connect(self._on_notification_received)
@@ -463,6 +796,9 @@ class BLEControllerApp(QMainWindow):
         self._set_connected_state(False)
         self._refresh_pwm_ui()
         self._renumber_script_rows()
+        self._update_command_ui()
+        self._update_responsive_layouts()
+        self.on_refresh_usb_ports()
 
     def _apply_styles(self):
         self.setStyleSheet(
@@ -482,12 +818,17 @@ class BLEControllerApp(QMainWindow):
                 background: {COLOR_PANEL};
                 border: 1px solid {COLOR_BORDER};
                 border-radius: 16px;
-                margin-top: 14px;
+                margin-top: 18px;
+                padding-top: 8px;
                 font-weight: 700;
             }}
             QGroupBox::title {{
-                left: 12px;
-                padding: 0 6px;
+                subcontrol-origin: margin;
+                subcontrol-position: top left;
+                left: 14px;
+                top: -2px;
+                background: {COLOR_PANEL};
+                padding: 2px 8px;
                 color: {COLOR_TEXT};
             }}
             QFrame#AppHeader, QFrame#ConnectionDrawer, QFrame[id^="channelEditor"] {{
@@ -592,19 +933,12 @@ class BLEControllerApp(QMainWindow):
             """
         )
 
-    def _wrap_in_scroll_area(self, content: QWidget, *, min_width: int, min_height: int = 0) -> QScrollArea:
-        layout = content.layout()
-        if layout is not None:
-            layout.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)
-
-        content.adjustSize()
-        hint = content.sizeHint()
-        content.setMinimumWidth(max(min_width, hint.width()))
+    def _wrap_in_scroll_area(self, content: QWidget, *, min_width: int = 0, min_height: int = 0) -> QScrollArea:
+        content.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        if min_width > 0:
+            content.setMinimumWidth(min_width)
         if min_height > 0:
-            content.setMinimumHeight(max(min_height, hint.height()))
-        else:
-            content.setMinimumHeight(hint.height())
-
+            content.setMinimumHeight(min_height)
         scroll = QScrollArea()
         scroll.setFrameShape(QFrame.Shape.NoFrame)
         scroll.setWidgetResizable(True)
@@ -641,9 +975,9 @@ class BLEControllerApp(QMainWindow):
         top_row.setSpacing(12)
         title_layout = QVBoxLayout()
         title_layout.setSpacing(2)
-        title = QLabel("ESP32-C3 PWM Studio")
+        title = QLabel("BLE Command + PWM Studio")
         title.setStyleSheet("font-size: 22px; font-weight: 800;")
-        subtitle = QLabel("PWM workspace for live tuning, scripted playback, and BLE debugging.")
+        subtitle = QLabel("PWM tuning, GPIO control, scripted playback, and raw command tools over BLE or USB.")
         subtitle.setWordWrap(True)
         subtitle.setStyleSheet(f"color: {COLOR_TEXT_MUTED};")
         title_layout.addWidget(title)
@@ -692,23 +1026,29 @@ class BLEControllerApp(QMainWindow):
         info_layout.setSpacing(2)
         title = QLabel("Device Setup")
         title.setStyleSheet("font-size: 18px; font-weight: 800;")
-        hint = QLabel("Use this only when you need to scan, connect, or switch peripherals.")
+        hint = QLabel("Use this panel to connect over BLE or the ESP32-C3 Type-C USB Serial/JTAG link before controlling PWM or GPIO.")
         hint.setWordWrap(True)
         hint.setStyleSheet(f"color: {COLOR_TEXT_MUTED};")
         info_layout.addWidget(title)
         info_layout.addWidget(hint)
         top_row.addLayout(info_layout, 1)
         top_row.addStretch()
+        layout.addLayout(top_row)
 
-        self.scan_btn = QPushButton("Scan Devices")
+        ble_group = QGroupBox("BLE Peripheral")
+        ble_layout = QVBoxLayout(ble_group)
+
+        ble_top_row = QHBoxLayout()
+        self.scan_btn = QPushButton("Scan BLE Devices")
         self.scan_btn.clicked.connect(self.on_scan_devices)
-        top_row.addWidget(self.scan_btn)
+        ble_top_row.addWidget(self.scan_btn)
 
-        self.connect_btn = QPushButton("Connect")
+        self.connect_btn = QPushButton("Connect BLE")
         self.connect_btn.clicked.connect(self.on_connect)
         self.connect_btn.setEnabled(False)
-        top_row.addWidget(self.connect_btn)
-        layout.addLayout(top_row)
+        ble_top_row.addWidget(self.connect_btn)
+        ble_top_row.addStretch()
+        ble_layout.addLayout(ble_top_row)
 
         self.devices_table = QTableWidget()
         self.devices_table.setColumnCount(3)
@@ -723,21 +1063,60 @@ class BLEControllerApp(QMainWindow):
         header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
-        layout.addWidget(self.devices_table)
+        ble_layout.addWidget(self.devices_table)
 
-        self.device_hint_label = QLabel("Open this panel when you want to discover or switch devices.")
+        self.device_hint_label = QLabel("Scan nearby BLE peripherals when you want wireless control.")
         self.device_hint_label.setWordWrap(True)
         self.device_hint_label.setStyleSheet(f"color: {COLOR_TEXT_MUTED};")
-        layout.addWidget(self.device_hint_label)
+        ble_layout.addWidget(self.device_hint_label)
+        layout.addWidget(ble_group)
+
+        usb_group = QGroupBox("USB Serial/JTAG")
+        usb_layout = QVBoxLayout(usb_group)
+
+        usb_top_row = QHBoxLayout()
+        self.refresh_usb_btn = QPushButton("Refresh USB Ports")
+        self.refresh_usb_btn.clicked.connect(self.on_refresh_usb_ports)
+        usb_top_row.addWidget(self.refresh_usb_btn)
+
+        self.connect_usb_btn = QPushButton("Connect USB")
+        self.connect_usb_btn.clicked.connect(self.on_connect_usb)
+        self.connect_usb_btn.setEnabled(False)
+        usb_top_row.addWidget(self.connect_usb_btn)
+        usb_top_row.addStretch()
+        usb_layout.addLayout(usb_top_row)
+
+        self.usb_ports_table = QTableWidget()
+        self.usb_ports_table.setColumnCount(3)
+        self.usb_ports_table.setHorizontalHeaderLabels(["Port", "Description", "VID/PID"])
+        self.usb_ports_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.usb_ports_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.usb_ports_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.usb_ports_table.setMinimumHeight(180)
+        self.usb_ports_table.verticalHeader().setDefaultSectionSize(34)
+        self.usb_ports_table.itemSelectionChanged.connect(self.on_usb_port_selected)
+        usb_header = self.usb_ports_table.horizontalHeader()
+        usb_header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        usb_header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        usb_header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        usb_layout.addWidget(self.usb_ports_table)
+
+        self.usb_hint_label = QLabel("Connect the ESP32-C3 Type-C cable, then refresh serial ports and choose the USB Serial/JTAG device.")
+        self.usb_hint_label.setWordWrap(True)
+        self.usb_hint_label.setStyleSheet(f"color: {COLOR_TEXT_MUTED};")
+        usb_layout.addWidget(self.usb_hint_label)
+        layout.addWidget(usb_group)
 
         return drawer
 
     def _build_main_tabs(self) -> QWidget:
         tabs = QTabWidget()
         tabs.setDocumentMode(True)
-        tabs.addTab(self._wrap_in_scroll_area(self._build_pwm_tab(), min_width=1180), "PWM Studio")
-        tabs.addTab(self._wrap_in_scroll_area(self._build_script_tab(), min_width=980), "Script Runner")
-        tabs.addTab(self._wrap_in_scroll_area(self._build_developer_tab(), min_width=860), "Developer")
+        tabs.addTab(self._wrap_in_scroll_area(self._build_pwm_tab()), "PWM Studio")
+        tabs.addTab(self._wrap_in_scroll_area(self._build_gpio_tab()), "GPIO Control")
+        tabs.addTab(self._wrap_in_scroll_area(self._build_script_tab()), "Script Runner")
+        tabs.addTab(self._wrap_in_scroll_area(self._build_command_tab()), "Command Console")
+        tabs.addTab(self._wrap_in_scroll_area(self._build_developer_tab()), "Developer")
         return tabs
 
     def _build_pwm_tab(self) -> QWidget:
@@ -746,31 +1125,27 @@ class BLEControllerApp(QMainWindow):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(14)
 
-        top_splitter = QSplitter(Qt.Orientation.Horizontal)
-        top_splitter.setChildrenCollapsible(False)
+        self.pwm_top_splitter = QSplitter(Qt.Orientation.Horizontal)
+        self.pwm_top_splitter.setChildrenCollapsible(False)
         self.pwm_global_group = self._build_pwm_global_group()
         self.pwm_state_group = self._build_pwm_state_group()
-        self.pwm_global_group.setMinimumWidth(430)
-        self.pwm_state_group.setMinimumWidth(320)
-        top_splitter.addWidget(self.pwm_global_group)
-        top_splitter.addWidget(self.pwm_state_group)
-        top_splitter.setStretchFactor(0, 3)
-        top_splitter.setStretchFactor(1, 2)
-        layout.addWidget(top_splitter)
+        self.pwm_top_splitter.addWidget(self.pwm_global_group)
+        self.pwm_top_splitter.addWidget(self.pwm_state_group)
+        self.pwm_top_splitter.setStretchFactor(0, 3)
+        self.pwm_top_splitter.setStretchFactor(1, 2)
+        layout.addWidget(self.pwm_top_splitter)
 
         layout.addWidget(self._build_pwm_tools_group())
 
-        content_splitter = QSplitter(Qt.Orientation.Horizontal)
-        content_splitter.setChildrenCollapsible(False)
+        self.pwm_content_splitter = QSplitter(Qt.Orientation.Horizontal)
+        self.pwm_content_splitter.setChildrenCollapsible(False)
         self.pwm_channels_group = self._build_pwm_channels_group()
         preview_group = self._build_pwm_preview_group()
-        self.pwm_channels_group.setMinimumWidth(620)
-        preview_group.setMinimumWidth(380)
-        content_splitter.addWidget(self.pwm_channels_group)
-        content_splitter.addWidget(preview_group)
-        content_splitter.setStretchFactor(0, 3)
-        content_splitter.setStretchFactor(1, 2)
-        layout.addWidget(content_splitter, 1)
+        self.pwm_content_splitter.addWidget(self.pwm_channels_group)
+        self.pwm_content_splitter.addWidget(preview_group)
+        self.pwm_content_splitter.setStretchFactor(0, 3)
+        self.pwm_content_splitter.setStretchFactor(1, 2)
+        layout.addWidget(self.pwm_content_splitter, 1)
 
         activity_group = QGroupBox("PWM Activity")
         activity_layout = QVBoxLayout(activity_group)
@@ -793,19 +1168,20 @@ class BLEControllerApp(QMainWindow):
         self.pwm_freq_spin = QSpinBox()
         self.pwm_freq_spin.setRange(MIN_FREQUENCY, MAX_FREQUENCY)
         self.pwm_freq_spin.setValue(100)
+        self.pwm_freq_spin.setKeyboardTracking(False)
         self.pwm_freq_spin.valueChanged.connect(self._on_pwm_controls_changed)
         frequency_row.addWidget(self.pwm_freq_spin)
         frequency_row.addStretch()
         layout.addLayout(frequency_row)
 
-        presets_row = QHBoxLayout()
+        presets_widget = QWidget()
+        presets_row = FlowLayout(presets_widget, margin=0, horizontal_spacing=8, vertical_spacing=8)
         for freq in (80, 100, 120):
             button = QPushButton(f"{freq} Hz")
             button.setProperty("compact", True)
             button.clicked.connect(lambda _checked=False, value=freq: self._set_frequency_preset(value))
             presets_row.addWidget(button)
-        presets_row.addStretch()
-        layout.addLayout(presets_row)
+        layout.addWidget(presets_widget)
 
         self.period_label = QLabel()
         self.period_label.setWordWrap(True)
@@ -861,9 +1237,9 @@ class BLEControllerApp(QMainWindow):
 
     def _build_pwm_tools_group(self) -> QWidget:
         self.pwm_tools_group = QGroupBox("PWM Tools")
-        layout = QGridLayout(self.pwm_tools_group)
-        layout.setHorizontalSpacing(12)
-        layout.setVerticalSpacing(12)
+        outer_layout = QVBoxLayout(self.pwm_tools_group)
+        tools_widget = QWidget()
+        layout = FlowLayout(tools_widget, margin=0, horizontal_spacing=10, vertical_spacing=10)
         tools = [
             ("All Off", lambda: self._set_all_duties(0.0)),
             ("All 50%", lambda: self._set_all_duties(50.0)),
@@ -879,10 +1255,9 @@ class BLEControllerApp(QMainWindow):
             button = QPushButton(label)
             button.clicked.connect(handler)
             button.setMinimumHeight(36)
-            layout.addWidget(button, index // 4, index % 4)
+            layout.addWidget(button)
 
-        for column in range(4):
-            layout.setColumnStretch(column, 1)
+        outer_layout.addWidget(tools_widget)
 
         return self.pwm_tools_group
 
@@ -915,21 +1290,86 @@ class BLEControllerApp(QMainWindow):
 
         return group
 
+    def _build_gpio_tab(self) -> QWidget:
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(14)
+
+        status_group = QGroupBox("GPIO Output Status")
+        status_layout = QVBoxLayout(status_group)
+        self.gpio_status_label = QLabel("Connect over BLE or USB to drive managed GPIO outputs.")
+        self.gpio_status_label.setWordWrap(True)
+        self.gpio_status_label.setStyleSheet("font-size: 16px; font-weight: 800;")
+        status_layout.addWidget(self.gpio_status_label)
+
+        self.gpio_hint_label = QLabel(
+            "Managed outputs are fixed to GPIO1, GPIO3, GPIO4, and GPIO10. Each switch is latched, so the pin holds its last commanded ON/OFF state until you change it again."
+        )
+        self.gpio_hint_label.setWordWrap(True)
+        self.gpio_hint_label.setStyleSheet(f"color: {COLOR_TEXT_MUTED};")
+        status_layout.addWidget(self.gpio_hint_label)
+        layout.addWidget(status_group)
+
+        tools_group = QGroupBox("GPIO Tools")
+        tools_layout = QVBoxLayout(tools_group)
+        tools_widget = QWidget()
+        tools_flow = FlowLayout(tools_widget, margin=0, horizontal_spacing=8, vertical_spacing=8)
+
+        all_off_btn = QPushButton("All OFF")
+        all_off_btn.clicked.connect(self.set_all_gpio_off)
+        tools_flow.addWidget(all_off_btn)
+
+        clear_gpio_btn = QPushButton("Clear UI State")
+        clear_gpio_btn.setProperty("compact", True)
+        clear_gpio_btn.clicked.connect(lambda: self._set_all_gpio_levels(None))
+        tools_flow.addWidget(clear_gpio_btn)
+
+        self.usb_query_pins_btn = QPushButton("USB Query Pins")
+        self.usb_query_pins_btn.setProperty("compact", True)
+        self.usb_query_pins_btn.clicked.connect(self.query_usb_supported_pins)
+        tools_flow.addWidget(self.usb_query_pins_btn)
+
+        tools_layout.addWidget(tools_widget)
+        layout.addWidget(tools_group)
+
+        outputs_group = QGroupBox("Managed GPIO Outputs")
+        outputs_layout = QVBoxLayout(outputs_group)
+        outputs_layout.setSpacing(12)
+        self.gpio_editors = []
+        for pin in GPIO_OUTPUT_PINS:
+            editor = GpioPinEditor(pin, self)
+            editor.level_change_requested.connect(self.on_gpio_level_change_requested)
+            self.gpio_editors.append(editor)
+            outputs_layout.addWidget(editor)
+        outputs_layout.addStretch()
+        layout.addWidget(outputs_group, 1)
+
+        log_group = QGroupBox("GPIO Activity")
+        log_layout = QVBoxLayout(log_group)
+        self.gpio_log = QTextEdit()
+        self.gpio_log.setReadOnly(True)
+        self.gpio_log.setMinimumHeight(140)
+        self.gpio_log.setMaximumHeight(160)
+        log_layout.addWidget(self.gpio_log)
+        layout.addWidget(log_group)
+
+        return tab
+
     def _build_script_tab(self) -> QWidget:
         tab = QWidget()
         layout = QVBoxLayout(tab)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(14)
 
-        top_splitter = QSplitter(Qt.Orientation.Horizontal)
-        top_splitter.setChildrenCollapsible(False)
+        self.script_top_splitter = QSplitter(Qt.Orientation.Horizontal)
+        self.script_top_splitter.setChildrenCollapsible(False)
 
         script_group = QGroupBox("Script Editor")
         script_layout = QVBoxLayout(script_group)
 
-        button_grid = QGridLayout()
-        button_grid.setHorizontalSpacing(10)
-        button_grid.setVerticalSpacing(10)
+        button_panel = QWidget()
+        button_grid = FlowLayout(button_panel, margin=0, horizontal_spacing=10, vertical_spacing=10)
         script_buttons = [
             ("Add Blank Step", self.add_blank_script_step),
             ("Capture Current PWM", self.add_current_state_script_step),
@@ -939,14 +1379,12 @@ class BLEControllerApp(QMainWindow):
             ("Delete Selected", self.remove_selected_script_step),
             ("Clear Script", self.clear_script_steps),
         ]
-        for index, (label, handler) in enumerate(script_buttons):
+        for label, handler in script_buttons:
             button = QPushButton(label)
             button.clicked.connect(handler)
             button.setMinimumHeight(38)
-            button_grid.addWidget(button, index // 4, index % 4)
-        for column in range(4):
-            button_grid.setColumnStretch(column, 1)
-        script_layout.addLayout(button_grid)
+            button_grid.addWidget(button)
+        script_layout.addWidget(button_panel)
 
         self.script_table = QTableWidget()
         self.script_table.setColumnCount(10)
@@ -986,8 +1424,7 @@ class BLEControllerApp(QMainWindow):
         file_row.addStretch()
         script_layout.addLayout(file_row)
 
-        script_group.setMinimumWidth(820)
-        top_splitter.addWidget(script_group)
+        self.script_top_splitter.addWidget(script_group)
 
         runner_group = QGroupBox("Script Runner")
         runner_layout = QVBoxLayout(runner_group)
@@ -1034,12 +1471,191 @@ class BLEControllerApp(QMainWindow):
         self.script_log.setMinimumHeight(180)
         runner_layout.addWidget(self.script_log)
 
-        runner_group.setMinimumWidth(360)
-        top_splitter.addWidget(runner_group)
-        top_splitter.setStretchFactor(0, 3)
-        top_splitter.setStretchFactor(1, 2)
-        layout.addWidget(top_splitter, 1)
+        self.script_top_splitter.addWidget(runner_group)
+        self.script_top_splitter.setStretchFactor(0, 3)
+        self.script_top_splitter.setStretchFactor(1, 2)
+        layout.addWidget(self.script_top_splitter, 1)
 
+        return tab
+
+    def _build_command_tab(self) -> QWidget:
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(14)
+
+        target_group = QGroupBox("Command Target")
+        target_layout = QVBoxLayout(target_group)
+        target_hint = QLabel(
+            "Choose the GATT characteristic you want to write, read, or subscribe to. This works with the connected ESP32-C3 and other BLE peripherals."
+        )
+        target_hint.setWordWrap(True)
+        target_hint.setStyleSheet(f"color: {COLOR_TEXT_MUTED};")
+        target_layout.addWidget(target_hint)
+
+        endpoint_grid = QGridLayout()
+        endpoint_grid.setHorizontalSpacing(10)
+        endpoint_grid.setVerticalSpacing(10)
+        endpoint_grid.setColumnStretch(1, 1)
+
+        endpoint_grid.addWidget(QLabel("Write UUID"), 0, 0)
+        self.command_write_uuid_input = QLineEdit(CHAR_UUID)
+        self.command_write_uuid_input.setPlaceholderText("Characteristic UUID used for write commands")
+        self.command_write_uuid_input.setMinimumWidth(420)
+        self.command_write_uuid_input.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.command_write_uuid_input.textChanged.connect(self._update_command_ui)
+        endpoint_grid.addWidget(self.command_write_uuid_input, 0, 1)
+
+        endpoint_grid.addWidget(QLabel("Read UUID"), 1, 0)
+        self.command_read_uuid_input = QLineEdit(CHAR_UUID)
+        self.command_read_uuid_input.setPlaceholderText("Characteristic UUID used for reads")
+        self.command_read_uuid_input.setMinimumWidth(420)
+        self.command_read_uuid_input.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.command_read_uuid_input.textChanged.connect(self._update_command_ui)
+        endpoint_grid.addWidget(self.command_read_uuid_input, 1, 1)
+
+        endpoint_grid.addWidget(QLabel("Notify UUID"), 2, 0)
+        self.command_notify_uuid_input = QLineEdit(CHAR_UUID)
+        self.command_notify_uuid_input.setPlaceholderText("Optional characteristic UUID used for notifications")
+        self.command_notify_uuid_input.setMinimumWidth(420)
+        self.command_notify_uuid_input.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.command_notify_uuid_input.textChanged.connect(self._update_command_ui)
+        endpoint_grid.addWidget(self.command_notify_uuid_input, 2, 1)
+
+        target_layout.addLayout(endpoint_grid)
+
+        endpoint_buttons_widget = QWidget()
+        endpoint_buttons_layout = FlowLayout(
+            endpoint_buttons_widget,
+            margin=0,
+            horizontal_spacing=8,
+            vertical_spacing=8,
+        )
+
+        self.command_refresh_btn = QPushButton("Refresh GATT Map")
+        self.command_refresh_btn.clicked.connect(self.refresh_command_characteristics)
+        endpoint_buttons_layout.addWidget(self.command_refresh_btn)
+
+        self.command_use_selected_write_btn = QPushButton("Use Selected As Write")
+        self.command_use_selected_write_btn.setProperty("compact", True)
+        self.command_use_selected_write_btn.clicked.connect(lambda: self._assign_selected_command_uuid("write"))
+        endpoint_buttons_layout.addWidget(self.command_use_selected_write_btn)
+
+        self.command_use_selected_read_btn = QPushButton("Use Selected As Read")
+        self.command_use_selected_read_btn.setProperty("compact", True)
+        self.command_use_selected_read_btn.clicked.connect(lambda: self._assign_selected_command_uuid("read"))
+        endpoint_buttons_layout.addWidget(self.command_use_selected_read_btn)
+
+        self.command_use_selected_notify_btn = QPushButton("Use Selected As Notify")
+        self.command_use_selected_notify_btn.setProperty("compact", True)
+        self.command_use_selected_notify_btn.clicked.connect(lambda: self._assign_selected_command_uuid("notify"))
+        endpoint_buttons_layout.addWidget(self.command_use_selected_notify_btn)
+
+        self.command_restore_defaults_btn = QPushButton("Restore PWM UUIDs")
+        self.command_restore_defaults_btn.setProperty("compact", True)
+        self.command_restore_defaults_btn.clicked.connect(self.restore_command_defaults)
+        endpoint_buttons_layout.addWidget(self.command_restore_defaults_btn)
+
+        self.command_clear_notify_btn = QPushButton("Clear Notify UUID")
+        self.command_clear_notify_btn.setProperty("compact", True)
+        self.command_clear_notify_btn.clicked.connect(lambda: self.command_notify_uuid_input.clear())
+        endpoint_buttons_layout.addWidget(self.command_clear_notify_btn)
+
+        target_layout.addWidget(endpoint_buttons_widget)
+
+        self.command_target_status_label = QLabel("Connect to a BLE device, then refresh the GATT map to pick a target characteristic.")
+        self.command_target_status_label.setWordWrap(True)
+        self.command_target_status_label.setStyleSheet(f"color: {COLOR_TEXT_MUTED};")
+        target_layout.addWidget(self.command_target_status_label)
+
+        self.command_char_table = QTableWidget()
+        self.command_char_table.setColumnCount(4)
+        self.command_char_table.setHorizontalHeaderLabels(["Service UUID", "Characteristic UUID", "Properties", "Description"])
+        self.command_char_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.command_char_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.command_char_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.command_char_table.setMinimumHeight(220)
+        self.command_char_table.verticalHeader().setVisible(False)
+        self.command_char_table.verticalHeader().setDefaultSectionSize(34)
+        self.command_char_table.itemSelectionChanged.connect(self._update_command_ui)
+        command_header = self.command_char_table.horizontalHeader()
+        command_header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        command_header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        command_header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        command_header.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        target_layout.addWidget(self.command_char_table)
+
+        layout.addWidget(target_group)
+
+        self.command_splitter = QSplitter(Qt.Orientation.Horizontal)
+        self.command_splitter.setChildrenCollapsible(False)
+
+        compose_group = QGroupBox("Compose Command")
+        compose_layout = QVBoxLayout(compose_group)
+
+        command_mode_row = QHBoxLayout()
+        command_mode_row.addWidget(QLabel("Payload Format"))
+        self.command_payload_mode_combo = QComboBox()
+        self.command_payload_mode_combo.addItem("Hex bytes", "hex")
+        self.command_payload_mode_combo.addItem("UTF-8 text", "utf8")
+        self.command_payload_mode_combo.currentIndexChanged.connect(self._update_command_input_placeholder)
+        command_mode_row.addWidget(self.command_payload_mode_combo)
+
+        self.command_append_lf_checkbox = QCheckBox("Append LF")
+        command_mode_row.addWidget(self.command_append_lf_checkbox)
+        command_mode_row.addStretch()
+        compose_layout.addLayout(command_mode_row)
+
+        self.command_payload_input = QLineEdit()
+        self.command_payload_input.setMinimumWidth(420)
+        self.command_payload_input.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.command_payload_input.returnPressed.connect(self.on_send_command)
+        compose_layout.addWidget(self.command_payload_input)
+
+        action_buttons_widget = QWidget()
+        action_buttons_layout = FlowLayout(action_buttons_widget, margin=0, horizontal_spacing=8, vertical_spacing=8)
+
+        self.command_send_btn = QPushButton("Send Command")
+        self.command_send_btn.clicked.connect(self.on_send_command)
+        action_buttons_layout.addWidget(self.command_send_btn)
+
+        self.command_read_btn = QPushButton("Read From UUID")
+        self.command_read_btn.clicked.connect(self.on_command_read)
+        action_buttons_layout.addWidget(self.command_read_btn)
+
+        self.command_start_notify_btn = QPushButton("Start Notify")
+        self.command_start_notify_btn.clicked.connect(self.on_command_start_notify)
+        action_buttons_layout.addWidget(self.command_start_notify_btn)
+
+        self.command_stop_notify_btn = QPushButton("Stop Notify")
+        self.command_stop_notify_btn.clicked.connect(self.on_command_stop_notify)
+        action_buttons_layout.addWidget(self.command_stop_notify_btn)
+
+        compose_layout.addWidget(action_buttons_widget)
+
+        self.command_send_status_label = QLabel("Use the selected write UUID to send raw hex or plain text commands.")
+        self.command_send_status_label.setWordWrap(True)
+        self.command_send_status_label.setStyleSheet(f"color: {COLOR_TEXT_MUTED};")
+        compose_layout.addWidget(self.command_send_status_label)
+        compose_layout.addStretch()
+
+        self.command_splitter.addWidget(compose_group)
+
+        command_log_group = QGroupBox("Command Log")
+        command_log_layout = QVBoxLayout(command_log_group)
+        self.command_log = QTextEdit()
+        self.command_log.setReadOnly(True)
+        command_log_layout.addWidget(self.command_log, 1)
+
+        clear_command_log_btn = QPushButton("Clear Command Log")
+        clear_command_log_btn.clicked.connect(self.command_log.clear)
+        command_log_layout.addWidget(clear_command_log_btn)
+        self.command_splitter.addWidget(command_log_group)
+        self.command_splitter.setStretchFactor(0, 2)
+        self.command_splitter.setStretchFactor(1, 3)
+        layout.addWidget(self.command_splitter, 1)
+
+        self._update_command_input_placeholder()
         return tab
 
     def _build_developer_tab(self) -> QWidget:
@@ -1064,7 +1680,9 @@ class BLEControllerApp(QMainWindow):
         custom_row = QHBoxLayout()
         self.custom_data_input = QLineEdit()
         self.custom_data_input.setPlaceholderText("Enter raw hex bytes, for example: 20 05 64 F4 01 01")
-        custom_row.addWidget(self.custom_data_input)
+        self.custom_data_input.setMinimumWidth(420)
+        self.custom_data_input.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        custom_row.addWidget(self.custom_data_input, 1)
 
         self.send_btn = QPushButton("Send Raw")
         self.send_btn.clicked.connect(self.on_send_custom_data)
@@ -1078,28 +1696,60 @@ class BLEControllerApp(QMainWindow):
 
         layout.addWidget(dev_group)
 
-        logs_splitter = QSplitter(Qt.Orientation.Horizontal)
-        logs_splitter.setChildrenCollapsible(False)
+        usb_dev_group = QGroupBox("USB Serial/JTAG Tools")
+        usb_dev_layout = QVBoxLayout(usb_dev_group)
+
+        usb_button_row = QHBoxLayout()
+        self.usb_ping_btn = QPushButton("Send PING")
+        self.usb_ping_btn.clicked.connect(lambda: self.send_usb_text_command("PING"))
+        usb_button_row.addWidget(self.usb_ping_btn)
+
+        self.usb_pins_btn = QPushButton("Query PINS")
+        self.usb_pins_btn.clicked.connect(lambda: self.send_usb_text_command("PINS"))
+        usb_button_row.addWidget(self.usb_pins_btn)
+        usb_button_row.addStretch()
+        usb_dev_layout.addLayout(usb_button_row)
+
+        usb_input_row = QHBoxLayout()
+        self.usb_command_input = QLineEdit()
+        self.usb_command_input.setPlaceholderText("Enter USB command, for example: GPIO 4 1 or PWM 5 100 50.0 0")
+        self.usb_command_input.setMinimumWidth(420)
+        self.usb_command_input.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.usb_command_input.returnPressed.connect(self.on_send_usb_custom_command)
+        usb_input_row.addWidget(self.usb_command_input, 1)
+
+        self.usb_send_btn = QPushButton("Send USB Command")
+        self.usb_send_btn.clicked.connect(self.on_send_usb_custom_command)
+        usb_input_row.addWidget(self.usb_send_btn)
+        usb_dev_layout.addLayout(usb_input_row)
+
+        self.usb_status_label = QLabel("Use this section for raw Type-C USB Serial/JTAG commands.")
+        self.usb_status_label.setWordWrap(True)
+        self.usb_status_label.setStyleSheet(f"color: {COLOR_TEXT_MUTED}; font-size: 14px; font-weight: 700;")
+        usb_dev_layout.addWidget(self.usb_status_label)
+
+        layout.addWidget(usb_dev_group)
+
+        self.developer_logs_splitter = QSplitter(Qt.Orientation.Horizontal)
+        self.developer_logs_splitter.setChildrenCollapsible(False)
 
         notify_group = QGroupBox("Notification Log")
         notify_layout = QVBoxLayout(notify_group)
         self.notify_log = QTextEdit()
         self.notify_log.setReadOnly(True)
         notify_layout.addWidget(self.notify_log)
-        notify_group.setMinimumWidth(340)
-        logs_splitter.addWidget(notify_group)
+        self.developer_logs_splitter.addWidget(notify_group)
 
         raw_group = QGroupBox("Raw Data")
         raw_layout = QVBoxLayout(raw_group)
         self.raw_data_display = QTextEdit()
         self.raw_data_display.setReadOnly(True)
         raw_layout.addWidget(self.raw_data_display)
-        raw_group.setMinimumWidth(340)
-        logs_splitter.addWidget(raw_group)
+        self.developer_logs_splitter.addWidget(raw_group)
 
-        logs_splitter.setStretchFactor(0, 1)
-        logs_splitter.setStretchFactor(1, 1)
-        layout.addWidget(logs_splitter, 1)
+        self.developer_logs_splitter.setStretchFactor(0, 1)
+        self.developer_logs_splitter.setStretchFactor(1, 1)
+        layout.addWidget(self.developer_logs_splitter, 1)
 
         clear_btn = QPushButton("Clear Developer Log")
         clear_btn.clicked.connect(self.on_clear_log)
@@ -1120,6 +1770,128 @@ class BLEControllerApp(QMainWindow):
         self._track_worker(worker)
         return worker
 
+    def _is_control_connected(self) -> bool:
+        if self.active_transport == TRANSPORT_BLE:
+            return self.ble_client.is_connected()
+        if self.active_transport == TRANSPORT_USB:
+            return self.serial_client.is_connected()
+        return False
+
+    def _using_ble_transport(self) -> bool:
+        return self.active_transport == TRANSPORT_BLE and self.ble_client.is_connected()
+
+    def _using_usb_transport(self) -> bool:
+        return self.active_transport == TRANSPORT_USB and self.serial_client.is_connected()
+
+    def _is_usb_handshake_line(self, line: str) -> bool:
+        return (
+            line.startswith("RESP OK READY ")
+            or line == "RESP OK PONG"
+            or line.startswith("RESP OK PINS ")
+            or line.startswith("RESP OK GPIO ")
+        )
+
+    def _mark_usb_handshake_confirmed(self):
+        if not self._using_usb_transport() or self._usb_handshake_confirmed:
+            return
+
+        self._usb_handshake_confirmed = True
+        self._usb_handshake_timer.stop()
+        self._usb_handshake_retry_timer.stop()
+        self.command_log.append("[USB] Firmware handshake confirmed")
+
+    def _send_usb_handshake_commands(self):
+        if not self._using_usb_transport() or self._usb_handshake_confirmed:
+            self._usb_handshake_retry_timer.stop()
+            return
+
+        try:
+            self.serial_client.write_line("PING")
+            self.serial_client.write_line("PINS")
+        except Exception as exc:
+            self.command_log.append(f"[USB][Error] Handshake command failed: {exc}")
+
+    def _selected_usb_port_looks_like_native_esp_jtag(self) -> bool:
+        if self._selected_serial_info is None:
+            return False
+
+        vid_pid = (self._selected_serial_info.get("vid_pid") or "").upper()
+        description = (self._selected_serial_info.get("description") or "").upper()
+        return ("VID:303A" in vid_pid and "PID:1001" in vid_pid) or "USB SERIAL DEVICE" in description
+
+    def _transport_display_name(self) -> str:
+        if self.active_transport == TRANSPORT_BLE:
+            return "BLE"
+        if self.active_transport == TRANSPORT_USB:
+            return "USB Serial/JTAG"
+        return "None"
+
+    def _transport_summary_text(self) -> str:
+        if self._using_ble_transport() and self._selected_device_info is not None:
+            return f"BLE | {self._selected_device_info['name']} | {self._selected_device_info['address']}"
+        if self._using_usb_transport() and self._selected_serial_info is not None:
+            return f"USB | {self._selected_serial_info['device']} | {self._selected_serial_info['description']}"
+        return "No device connected"
+
+    def _pwm_transport_ready(self) -> bool:
+        if self._using_usb_transport():
+            return True
+        return self._using_ble_transport() and self._default_pwm_endpoint_available
+
+    def _set_all_gpio_levels(self, level: Optional[bool]):
+        for pin in GPIO_OUTPUT_PINS:
+            self.gpio_levels[pin] = level
+        for editor in getattr(self, "gpio_editors", []):
+            editor.set_pending(False)
+            editor.set_level(level)
+
+    def _set_gpio_level_in_ui(self, pin: int, level: Optional[bool]):
+        self.gpio_levels[pin] = level
+        for editor in getattr(self, "gpio_editors", []):
+            if editor.pin == pin:
+                editor.set_pending(False)
+                editor.set_level(level)
+                break
+
+    def _set_gpio_pending_in_ui(self, pin: int, pending: bool):
+        for editor in getattr(self, "gpio_editors", []):
+            if editor.pin == pin:
+                editor.set_pending(pending)
+                break
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._update_responsive_layouts()
+
+    def _set_splitter_orientation(self, splitter: Optional[QSplitter], orientation: Qt.Orientation):
+        if splitter is None or splitter.orientation() == orientation:
+            return
+        splitter.setOrientation(orientation)
+        splitter.setSizes([1, 1])
+
+    def _update_responsive_layouts(self):
+        width = self.width()
+        self._set_splitter_orientation(
+            getattr(self, "pwm_top_splitter", None),
+            Qt.Orientation.Vertical if width < 1200 else Qt.Orientation.Horizontal,
+        )
+        self._set_splitter_orientation(
+            getattr(self, "pwm_content_splitter", None),
+            Qt.Orientation.Vertical if width < 1380 else Qt.Orientation.Horizontal,
+        )
+        self._set_splitter_orientation(
+            getattr(self, "script_top_splitter", None),
+            Qt.Orientation.Vertical if width < 1180 else Qt.Orientation.Horizontal,
+        )
+        self._set_splitter_orientation(
+            getattr(self, "command_splitter", None),
+            Qt.Orientation.Vertical if width < 1180 else Qt.Orientation.Horizontal,
+        )
+        self._set_splitter_orientation(
+            getattr(self, "developer_logs_splitter", None),
+            Qt.Orientation.Vertical if width < 980 else Qt.Orientation.Horizontal,
+        )
+
     def toggle_connection_drawer(self):
         visible = not self.connection_drawer.isVisible()
         if visible:
@@ -1133,10 +1905,12 @@ class BLEControllerApp(QMainWindow):
     def connection_drawer(self) -> QFrame:
         return self.connection_drawer_frame
 
-    def _current_pwm_state(self) -> PwmState:
+    def _current_pwm_state(self, *, commit_pending_text: bool = False) -> PwmState:
+        if commit_pending_text:
+            self.pwm_freq_spin.interpretText()
         return PwmState(
             frequency=self.pwm_freq_spin.value(),
-            channels=tuple(editor.config() for editor in self.channel_editors),
+            channels=tuple(editor.config(commit_pending_text=commit_pending_text) for editor in self.channel_editors),
         )
 
     def _state_equals(self, left: Optional[PwmState], right: Optional[PwmState]) -> bool:
@@ -1157,33 +1931,52 @@ class BLEControllerApp(QMainWindow):
 
     def _set_connected_state(self, connected: bool):
         self.connect_btn.setEnabled(not connected and self.devices_table.currentRow() >= 0)
+        self.connect_usb_btn.setEnabled(not connected and self.usb_ports_table.currentRow() >= 0)
         self.disconnect_btn.setEnabled(connected)
-        self.toggle_btn.setEnabled(connected)
-        self.send_btn.setEnabled(connected)
-        self.read_btn.setEnabled(connected)
-        self.pwm_apply_btn.setEnabled(connected and not self._apply_in_flight and not self.script_running)
+        ble_tools_connected = self._using_ble_transport()
+        self.toggle_btn.setEnabled(ble_tools_connected)
+        self.send_btn.setEnabled(ble_tools_connected)
+        self.read_btn.setEnabled(ble_tools_connected)
+        usb_tools_connected = self._using_usb_transport()
+        if hasattr(self, "usb_send_btn"):
+            self.usb_send_btn.setEnabled(usb_tools_connected)
+            self.usb_ping_btn.setEnabled(usb_tools_connected)
+            self.usb_pins_btn.setEnabled(usb_tools_connected)
+            self.usb_command_input.setEnabled(usb_tools_connected)
+            self.usb_status_label.setText(
+                "USB Serial/JTAG connected. Commands use the firmware text protocol."
+                if usb_tools_connected
+                else "Use this section for raw Type-C USB Serial/JTAG commands."
+            )
 
         if connected:
-            self.connection_chip.setText("Connected")
+            transport_name = self._transport_display_name()
+            self.connection_chip.setText(f"{transport_name} Connected")
             self.connection_chip.setStyleSheet(
                 f"background: #11271a; color: #86efac; border: 1px solid #1f5c33; border-radius: 12px; padding: 6px 12px; font-weight: 700;"
             )
-            if self.device_summary_label.text().strip() == "No device connected":
-                self.device_summary_label.setText("Connected to BLE peripheral")
+            self.device_summary_label.setText(self._transport_summary_text())
             if self.connection_drawer.isVisible():
                 self.connection_drawer.hide()
                 self.toggle_connection_drawer_btn.setText("Devices")
         else:
+            self.connected_characteristics = []
+            self._default_pwm_endpoint_available = True
             self.connection_chip.setText("Disconnected")
             self.connection_chip.setStyleSheet(
                 f"background: #2b1a1a; color: #fca5a5; border: 1px solid #5f2a2a; border-radius: 12px; padding: 6px 12px; font-weight: 700;"
             )
             self._selected_device_info = None
+            self._selected_serial_info = None
             self.device_summary_label.setText("No device connected")
             self.pwm_connection_label.setText("Connect a device to push manual PWM updates.")
             self._auto_apply_timer.stop()
+            self._clear_command_characteristics()
+            self._set_all_gpio_levels(None)
 
+        self._update_command_ui()
         self._refresh_pwm_ui()
+        self._refresh_gpio_ui()
 
     def _set_pwm_controls_enabled(self, enabled: bool):
         self.pwm_global_group.setEnabled(enabled)
@@ -1198,7 +1991,7 @@ class BLEControllerApp(QMainWindow):
         self.waveform_preview.set_pwm_state(state)
 
         period_ms = 1000.0 / state.frequency
-        self.period_label.setText(f"Period: {period_ms:.2f} ms | 3 BLE writes per full PWM snapshot")
+        self.period_label.setText(f"Period: {period_ms:.2f} ms | 3 transport writes per full PWM snapshot")
 
         actual_highs = []
         for channel in state.channels:
@@ -1211,12 +2004,16 @@ class BLEControllerApp(QMainWindow):
         )
 
         dirty = not self._state_equals(state, self.last_applied_state)
+        pwm_ready = self._pwm_transport_ready()
         if self.script_running:
             self.pwm_sync_label.setText("Script is driving output")
             self.pwm_sync_label.setStyleSheet(f"font-size: 16px; font-weight: 800; color: {COLOR_WARNING};")
         elif self._apply_in_flight:
             self.pwm_sync_label.setText("Applying...")
             self.pwm_sync_label.setStyleSheet(f"font-size: 16px; font-weight: 800; color: {COLOR_WARNING};")
+        elif self._using_ble_transport() and not self._default_pwm_endpoint_available:
+            self.pwm_sync_label.setText("PWM endpoint not found")
+            self.pwm_sync_label.setStyleSheet(f"font-size: 16px; font-weight: 800; color: {COLOR_DANGER};")
         elif dirty:
             self.pwm_sync_label.setText("Pending changes")
             self.pwm_sync_label.setStyleSheet(f"font-size: 16px; font-weight: 800; color: {COLOR_WARNING};")
@@ -1235,14 +2032,44 @@ class BLEControllerApp(QMainWindow):
         else:
             self.pwm_last_applied_label.setText(self.last_applied_at.strftime("Last applied: %Y-%m-%d %H:%M:%S"))
 
+        if not self._is_control_connected():
+            self.pwm_connection_label.setText("Connect over BLE or USB to push manual PWM updates.")
+        elif self._using_ble_transport() and not self._default_pwm_endpoint_available:
+            self.pwm_connection_label.setText(
+                "Connected, but this device does not expose the default PWM characteristic. Use Command Console or connect to the PWM firmware."
+            )
+        elif self._using_usb_transport():
+            self.pwm_connection_label.setText("Connected over USB Serial/JTAG. Live PWM edits can now be pushed to the device.")
+        else:
+            self.pwm_connection_label.setText("Connected over BLE. Live PWM edits can now be pushed to the device.")
+
         self.pwm_restore_btn.setEnabled(
             self.last_applied_state is not None
             and dirty
             and not self._apply_in_flight
             and not self.script_running
         )
-        self.pwm_apply_btn.setEnabled(self.ble_client.is_connected() and not self._apply_in_flight and not self.script_running)
+        self.pwm_apply_btn.setEnabled(pwm_ready and not self._apply_in_flight and not self.script_running)
         self.pwm_apply_btn.setText("Apply To Device" if not self._apply_in_flight else "Applying...")
+
+    def _refresh_gpio_ui(self):
+        if not hasattr(self, "gpio_status_label"):
+            return
+
+        gpio_interactive = self._is_control_connected()
+        if not self._is_control_connected():
+            self.gpio_status_label.setText("Connect over BLE or USB to drive managed GPIO outputs.")
+            self.gpio_status_label.setStyleSheet(f"font-size: 16px; font-weight: 800; color: {COLOR_TEXT};")
+        elif self._using_usb_transport():
+            self.gpio_status_label.setText("USB Serial/JTAG connected")
+            self.gpio_status_label.setStyleSheet(f"font-size: 16px; font-weight: 800; color: {COLOR_SUCCESS};")
+        elif self._using_ble_transport():
+            self.gpio_status_label.setText("BLE connected")
+            self.gpio_status_label.setStyleSheet(f"font-size: 16px; font-weight: 800; color: {COLOR_SUCCESS};")
+
+        self.usb_query_pins_btn.setEnabled(self._using_usb_transport())
+        for editor in getattr(self, "gpio_editors", []):
+            editor.set_transport_enabled(gpio_interactive)
 
     def _set_frequency_preset(self, frequency: int):
         self.pwm_freq_spin.setValue(frequency)
@@ -1300,19 +2127,304 @@ class BLEControllerApp(QMainWindow):
         self._queue_auto_apply()
 
     def _queue_auto_apply(self):
-        if self.auto_apply_checkbox.isChecked() and self.ble_client.is_connected() and not self.script_running:
+        if (
+            self.auto_apply_checkbox.isChecked()
+            and self._pwm_transport_ready()
+            and not self.script_running
+        ):
             self._auto_apply_timer.start(AUTO_APPLY_DEBOUNCE_MS)
 
     def _auto_apply_if_needed(self):
         if self.script_running:
             return
-        if not self.ble_client.is_connected() or self._apply_in_flight:
+        if self._using_ble_transport() and not self._default_pwm_endpoint_available:
+            return
+        if not self._is_control_connected() or self._apply_in_flight:
             if self._apply_in_flight:
                 self._apply_retry_requested = True
             return
         if self._state_equals(self._current_pwm_state(), self.last_applied_state):
             return
         self.on_pwm_apply(silent=True)
+
+    def _notification_bridge(self, sender, data):
+        self.notification_received.emit(str(sender), bytes(data))
+
+    def restore_command_defaults(self):
+        self.command_write_uuid_input.setText(CHAR_UUID)
+        self.command_read_uuid_input.setText(CHAR_UUID)
+        self.command_notify_uuid_input.setText(CHAR_UUID)
+
+    def _clear_command_characteristics(self):
+        if hasattr(self, "command_char_table"):
+            self.command_char_table.setRowCount(0)
+        self.connected_characteristics = []
+
+    def _selected_command_characteristic(self) -> Optional[dict]:
+        row = self.command_char_table.currentRow()
+        if 0 <= row < len(self.connected_characteristics):
+            return self.connected_characteristics[row]
+        return None
+
+    def _select_command_characteristic_by_uuid(self, char_uuid: str):
+        target_uuid = char_uuid.strip().lower()
+        for row, entry in enumerate(self.connected_characteristics):
+            if entry["char_uuid"].strip().lower() == target_uuid:
+                self.command_char_table.selectRow(row)
+                return
+
+    def _populate_command_characteristics(self, entries: list[dict]):
+        self.connected_characteristics = entries
+        self.command_char_table.setRowCount(0)
+
+        for entry in entries:
+            row = self.command_char_table.rowCount()
+            self.command_char_table.insertRow(row)
+
+            service_item = QTableWidgetItem(entry["service_uuid"])
+            service_item.setData(Qt.ItemDataRole.UserRole, entry)
+            self.command_char_table.setItem(row, 0, service_item)
+            self.command_char_table.setItem(row, 1, QTableWidgetItem(entry["char_uuid"]))
+            self.command_char_table.setItem(row, 2, QTableWidgetItem(", ".join(entry["properties"])))
+            description = entry["char_description"] or entry["service_description"] or "--"
+            self.command_char_table.setItem(row, 3, QTableWidgetItem(description))
+
+    def _assign_selected_command_uuid(self, target: str):
+        entry = self._selected_command_characteristic()
+        if entry is None:
+            return
+
+        capabilities = {
+            "write": entry["writable"],
+            "read": entry["readable"],
+            "notify": entry["notifiable"],
+        }
+        if not capabilities[target]:
+            QMessageBox.warning(
+                self,
+                "Unsupported Characteristic",
+                f"The selected characteristic does not advertise {target} support.",
+            )
+            return
+
+        inputs = {
+            "write": self.command_write_uuid_input,
+            "read": self.command_read_uuid_input,
+            "notify": self.command_notify_uuid_input,
+        }
+        inputs[target].setText(entry["char_uuid"])
+        self._update_command_ui()
+
+    def _command_uuid_from_input(self, input_widget: QLineEdit, label: str, *, allow_empty: bool = False) -> Optional[str]:
+        value = input_widget.text().strip()
+        if value:
+            return value
+        if allow_empty:
+            return None
+        raise ValueError(f"{label} UUID is empty")
+
+    def _update_command_input_placeholder(self):
+        mode = self.command_payload_mode_combo.currentData()
+        if mode == "utf8":
+            self.command_payload_input.setPlaceholderText("Enter a plain-text command, for example: AT+STATUS?")
+        else:
+            self.command_payload_input.setPlaceholderText("Enter raw hex bytes, for example: 20 05 64 F4 01 01")
+
+    def _format_ascii_preview(self, payload: bytes) -> str:
+        preview = payload.decode("utf-8", errors="replace").replace("\r", "\\r").replace("\n", "\\n")
+        return preview if preview else "<binary>"
+
+    def _format_payload_log(self, payload: bytes) -> str:
+        return f"hex={payload.hex(' ')} | text={self._format_ascii_preview(payload)}"
+
+    def _build_command_payload(self) -> bytes:
+        raw_text = self.command_payload_input.text()
+        if not raw_text.strip():
+            raise ValueError("command payload is empty")
+
+        if self.command_payload_mode_combo.currentData() == "utf8":
+            payload = raw_text.encode("utf-8")
+        else:
+            payload = self._parse_hex_input(raw_text)
+
+        if self.command_append_lf_checkbox.isChecked():
+            payload += b"\n"
+
+        if not payload:
+            raise ValueError("command payload is empty")
+        return payload
+
+    def _update_command_ui(self):
+        connected = self._using_ble_transport()
+        selected = self._selected_command_characteristic()
+
+        if hasattr(self, "command_refresh_btn"):
+            self.command_refresh_btn.setEnabled(connected)
+            self.command_use_selected_write_btn.setEnabled(connected and selected is not None and selected["writable"])
+            self.command_use_selected_read_btn.setEnabled(connected and selected is not None and selected["readable"])
+            self.command_use_selected_notify_btn.setEnabled(connected and selected is not None and selected["notifiable"])
+
+            has_write_uuid = bool(self.command_write_uuid_input.text().strip())
+            has_read_uuid = bool(self.command_read_uuid_input.text().strip())
+            has_notify_uuid = bool(self.command_notify_uuid_input.text().strip())
+
+            self.command_send_btn.setEnabled(connected and has_write_uuid)
+            self.command_read_btn.setEnabled(connected and has_read_uuid)
+            self.command_start_notify_btn.setEnabled(connected and has_notify_uuid)
+            self.command_stop_notify_btn.setEnabled(connected and self.ble_client.active_notify_uuid is not None)
+
+            if not connected:
+                if self._using_usb_transport():
+                    self.command_target_status_label.setText("BLE GATT tools are unavailable while USB Serial/JTAG is the active transport.")
+                else:
+                    self.command_target_status_label.setText(
+                        "Connect to a BLE device, then refresh the GATT map to pick a target characteristic."
+                    )
+            elif not self.connected_characteristics:
+                self.command_target_status_label.setText(
+                    "Connected. Refresh the GATT map to inspect services and choose command endpoints."
+                )
+            elif selected is not None:
+                self.command_target_status_label.setText(
+                    f"Selected {selected['char_uuid']} | Properties: {', '.join(selected['properties'])}"
+                )
+            else:
+                self.command_target_status_label.setText(
+                    f"Loaded {len(self.connected_characteristics)} characteristics from the connected device."
+                )
+
+            active_notify = self.ble_client.active_notify_uuid or "--"
+            self.command_send_status_label.setText(
+                " | ".join(
+                    [
+                        f"Write {self.command_write_uuid_input.text().strip() or '--'}",
+                        f"Read {self.command_read_uuid_input.text().strip() or '--'}",
+                        f"Notify {self.command_notify_uuid_input.text().strip() or '--'}",
+                        f"Active {active_notify}",
+                    ]
+                )
+            )
+
+    def refresh_command_characteristics(self):
+        if not self._using_ble_transport():
+            QMessageBox.warning(self, "Not Connected", "Connect to a device before refreshing the GATT map.")
+            return
+
+        self.command_refresh_btn.setEnabled(False)
+        self.command_refresh_btn.setText("Refreshing...")
+        self.command_target_status_label.setText("Reading GATT services and characteristics...")
+
+        worker = self.run_async(self.ble_client.discover_characteristics())
+        worker.result.connect(self._on_command_characteristics_loaded)
+        worker.error.connect(self._on_command_characteristics_error)
+        worker.finished.connect(self._on_command_characteristics_finished)
+        worker.start()
+
+    def _on_command_characteristics_loaded(self, entries: list[dict]):
+        self._populate_command_characteristics(entries)
+        self._default_pwm_endpoint_available = any(
+            entry["char_uuid"].strip().lower() == CHAR_UUID.lower() and entry["writable"] for entry in entries
+        )
+        if not self._default_pwm_endpoint_available:
+            self._auto_apply_timer.stop()
+
+        preferred_uuid = CHAR_UUID if self._default_pwm_endpoint_available else None
+        if preferred_uuid is not None:
+            self._select_command_characteristic_by_uuid(preferred_uuid)
+        elif entries:
+            writable_index = next((index for index, entry in enumerate(entries) if entry["writable"]), 0)
+            self.command_char_table.selectRow(writable_index)
+
+        if entries:
+            self.command_log.append(f"[Command] Loaded {len(entries)} GATT characteristics")
+        else:
+            self.command_log.append("[Command] Connected device returned no characteristics")
+
+        self._refresh_pwm_ui()
+        self._update_command_ui()
+
+    def _on_command_characteristics_error(self, error: str):
+        self.command_log.append(f"[Command][Error] Failed to load GATT map: {error}")
+        self.command_target_status_label.setText(f"GATT discovery failed: {error}")
+
+    def _on_command_characteristics_finished(self):
+        self.command_refresh_btn.setText("Refresh GATT Map")
+        self._update_command_ui()
+
+    def on_send_command(self):
+        if not self._using_ble_transport():
+            QMessageBox.warning(self, "Not Connected", "Connect to a device before sending commands.")
+            return
+
+        try:
+            write_uuid = self._command_uuid_from_input(self.command_write_uuid_input, "Write")
+            payload = self._build_command_payload()
+        except ValueError as exc:
+            QMessageBox.warning(self, "Invalid Command", str(exc))
+            return
+
+        worker = self.run_async(self.ble_client.write_characteristic(payload, write_uuid))
+        worker.result.connect(lambda _result=None, uuid=write_uuid, sent_payload=payload: self._on_command_write_result(uuid, sent_payload))
+        worker.error.connect(lambda error, uuid=write_uuid: self.command_log.append(f"[Command][Error][Write {uuid}] {error}"))
+        worker.start()
+
+    def _on_command_write_result(self, char_uuid: str, payload: bytes):
+        self.command_log.append(f"[Command][Sent][{char_uuid}] {self._format_payload_log(payload)}")
+
+    def on_command_read(self):
+        if not self._using_ble_transport():
+            QMessageBox.warning(self, "Not Connected", "Connect to a device before reading.")
+            return
+
+        try:
+            read_uuid = self._command_uuid_from_input(self.command_read_uuid_input, "Read")
+        except ValueError as exc:
+            QMessageBox.warning(self, "Missing UUID", str(exc))
+            return
+
+        worker = self.run_async(self.ble_client.read_characteristic(read_uuid))
+        worker.result.connect(lambda data, uuid=read_uuid: self._on_command_read_result(uuid, data))
+        worker.error.connect(lambda error, uuid=read_uuid: self.command_log.append(f"[Command][Error][Read {uuid}] {error}"))
+        worker.start()
+
+    def _on_command_read_result(self, char_uuid: str, data: bytes):
+        self.command_log.append(f"[Command][Read][{char_uuid}] {self._format_payload_log(data)}")
+
+    def on_command_start_notify(self):
+        if not self._using_ble_transport():
+            QMessageBox.warning(self, "Not Connected", "Connect to a device before starting notifications.")
+            return
+
+        try:
+            notify_uuid = self._command_uuid_from_input(self.command_notify_uuid_input, "Notify")
+        except ValueError as exc:
+            QMessageBox.warning(self, "Missing UUID", str(exc))
+            return
+
+        worker = self.run_async(self.ble_client.start_notifications(notify_uuid, self._notification_bridge))
+        worker.result.connect(self._on_command_notify_started)
+        worker.error.connect(lambda error, uuid=notify_uuid: self.command_log.append(f"[Command][Error][Notify {uuid}] {error}"))
+        worker.finished.connect(self._update_command_ui)
+        worker.start()
+
+    def _on_command_notify_started(self, active_uuid: str):
+        self.command_log.append(f"[Command][Notify] Listening on {active_uuid}")
+        self._update_command_ui()
+
+    def on_command_stop_notify(self):
+        if not self._using_ble_transport() or self.ble_client.active_notify_uuid is None:
+            return
+
+        active_uuid = self.ble_client.active_notify_uuid
+        worker = self.run_async(self.ble_client.stop_notifications(active_uuid))
+        worker.result.connect(lambda _result=None, uuid=active_uuid: self._on_command_notify_stopped(uuid))
+        worker.error.connect(lambda error, uuid=active_uuid: self.command_log.append(f"[Command][Error][Stop Notify {uuid}] {error}"))
+        worker.finished.connect(self._update_command_ui)
+        worker.start()
+
+    def _on_command_notify_stopped(self, char_uuid: str):
+        self.command_log.append(f"[Command][Notify] Stopped listening on {char_uuid}")
+        self._update_command_ui()
 
     def on_scan_devices(self):
         if self.scan_thread is not None and self.scan_thread.isRunning():
@@ -1367,7 +2479,7 @@ class BLEControllerApp(QMainWindow):
 
     def on_device_selected(self):
         row = self.devices_table.currentRow()
-        can_connect = not self.ble_client.is_connected() and row >= 0
+        can_connect = not self._is_control_connected() and row >= 0
         self.connect_btn.setEnabled(can_connect)
 
         if row >= 0:
@@ -1381,7 +2493,153 @@ class BLEControllerApp(QMainWindow):
                 f"Selected: {info['name']} | {info['address']} | RSSI {info['rssi']}"
             )
 
+    def on_refresh_usb_ports(self):
+        self._serial_scan_results = self.serial_client.list_ports()
+        self.usb_ports_table.setRowCount(0)
+
+        for port in self._serial_scan_results:
+            row = self.usb_ports_table.rowCount()
+            self.usb_ports_table.insertRow(row)
+            self.usb_ports_table.setItem(row, 0, QTableWidgetItem(port["device"]))
+            self.usb_ports_table.setItem(row, 1, QTableWidgetItem(port["description"]))
+            self.usb_ports_table.setItem(row, 2, QTableWidgetItem(port["vid_pid"]))
+
+        if self._serial_scan_results:
+            self.usb_ports_table.selectRow(0)
+            top = self._serial_scan_results[0]
+            self.usb_hint_label.setText(
+                f"Found {len(self._serial_scan_results)} serial ports. Top candidate: {top['device']} | {top['description']}"
+            )
+        else:
+            self.usb_hint_label.setText("No serial ports found. Plug the ESP32-C3 Type-C cable in and refresh again.")
+
+    def on_usb_port_selected(self):
+        row = self.usb_ports_table.currentRow()
+        can_connect = not self._is_control_connected() and row >= 0
+        self.connect_usb_btn.setEnabled(can_connect)
+
+        if row >= 0:
+            info = {
+                "device": self.usb_ports_table.item(row, 0).text(),
+                "description": self.usb_ports_table.item(row, 1).text(),
+                "vid_pid": self.usb_ports_table.item(row, 2).text(),
+            }
+            self._selected_serial_info = info
+            self.usb_hint_label.setText(
+                f"Selected: {info['device']} | {info['description']} | {info['vid_pid'] or 'No VID/PID'}"
+            )
+
+    def on_connect_usb(self):
+        if self._is_control_connected():
+            QMessageBox.warning(self, "Already Connected", "Disconnect the current transport before opening USB.")
+            return
+
+        row = self.usb_ports_table.currentRow()
+        if row < 0:
+            QMessageBox.warning(self, "No USB Port", "Please select a serial port")
+            return
+
+        port_item = self.usb_ports_table.item(row, 0)
+        desc_item = self.usb_ports_table.item(row, 1)
+        if port_item is None:
+            QMessageBox.warning(self, "No USB Port", "Selected row has no serial port name")
+            return
+
+        self.connect_usb_btn.setEnabled(False)
+        self.connect_usb_btn.setText("Connecting...")
+        self.usb_hint_label.setText(f"Connecting to {port_item.text()} ({desc_item.text() if desc_item else ''})...")
+
+        try:
+            self.serial_client.connect(
+                port_item.text(),
+                on_line=self._on_usb_line_received,
+                on_error=self._on_usb_error,
+            )
+        except Exception as exc:
+            self.connect_usb_btn.setText("Connect USB")
+            self.connect_usb_btn.setEnabled(True)
+            QMessageBox.critical(self, "USB Connection Error", f"Failed to open serial port: {exc}")
+            return
+
+        self.active_transport = TRANSPORT_USB
+        self._usb_handshake_confirmed = False
+        self._default_pwm_endpoint_available = True
+        self._clear_command_characteristics()
+        self._set_connected_state(True)
+        self.usb_hint_label.setText("USB port opened. Waiting for firmware handshake...")
+        self.command_log.append("[USB] Port opened, validating firmware handshake")
+        self.gpio_log.append("[GPIO] USB Serial/JTAG connected")
+        self.connect_usb_btn.setText("Connect USB")
+        self._usb_handshake_timer.start(USB_HANDSHAKE_TIMEOUT_MS)
+        self._usb_handshake_retry_timer.start()
+        self._queue_auto_apply()
+
+    def _disconnect_usb_transport(self):
+        self._usb_handshake_timer.stop()
+        self._usb_handshake_retry_timer.stop()
+        self._usb_handshake_confirmed = False
+        self.serial_client.disconnect()
+
+    def _on_usb_line_received(self, line: str):
+        self.command_log.append(f"[USB] {line}")
+        self.raw_data_display.setText(line)
+        if self._is_usb_handshake_line(line):
+            self._mark_usb_handshake_confirmed()
+        if line.startswith("RESP OK PINS "):
+            self.usb_status_label.setText(f"Firmware reported managed pins: {line.removeprefix('RESP OK PINS ')}")
+        elif line.startswith("RESP OK GPIO "):
+            self.usb_status_label.setText(line)
+        elif line.startswith("RESP OK READY "):
+            self.usb_status_label.setText("USB Serial/JTAG connected and ready.")
+        elif line == "RESP OK PONG":
+            self.usb_status_label.setText("USB firmware responded to PING.")
+
+    def _on_usb_error(self, error: str):
+        self.command_log.append(f"[USB][Error] {error}")
+        if self._using_usb_transport():
+            self._disconnect_usb_transport()
+            self.active_transport = None
+            self._set_connected_state(False)
+
+    def _on_usb_handshake_timeout(self):
+        if not self._using_usb_transport() or self._usb_handshake_confirmed:
+            return
+
+        port_name = self._selected_serial_info["device"] if self._selected_serial_info is not None else "selected port"
+        self.command_log.append(f"[USB][Error] No firmware handshake received from {port_name}")
+        self.usb_hint_label.setText("Opened COM port, but firmware handshake did not respond.")
+        self._disconnect_usb_transport()
+        self.active_transport = None
+        self._set_connected_state(False)
+
+        if self._selected_usb_port_looks_like_native_esp_jtag():
+            details = (
+                f"{port_name} is the ESP32-C3 native USB Serial/JTAG port, but the firmware command channel did not answer.\n\n"
+                "In this situation the chip is often still sitting in ROM download mode after flashing, so BLE disappears and the app USB protocol never starts.\n\n"
+                "Try this sequence:\n"
+                "1. Close ESP-IDF Monitor and any serial terminal on that COM port.\n"
+                "2. Press EN/RESET once, or unplug/replug power, so the chip boots the application.\n"
+                "3. Wait 2-3 seconds, then connect from this app again.\n\n"
+                "If the board repeatedly falls back into download mode, avoid using the Type-C USB Serial/JTAG transport for control on this setup and use BLE or an external USB-UART bridge instead."
+            )
+        else:
+            details = (
+                f"{port_name} opened successfully, but it did not respond to the PWM firmware USB protocol.\n\n"
+                "Expected replies include RESP OK READY USB_SERIAL_JTAG, RESP OK PONG, or RESP OK PINS ...\n"
+                "This usually means you selected the wrong COM port or the board is not running the latest firmware."
+            )
+
+        QMessageBox.warning(
+            self,
+            "USB Handshake Failed",
+            details,
+        )
+
     def on_connect(self):
+        if self._is_control_connected():
+            QMessageBox.warning(self, "Already Connected", "Disconnect the current transport before opening BLE.")
+            return
+
         row = self.devices_table.currentRow()
         if row < 0:
             QMessageBox.warning(self, "Error", "Please select a device")
@@ -1404,33 +2662,44 @@ class BLEControllerApp(QMainWindow):
         worker.start()
 
     async def async_connect(self, address: str) -> bool:
-        def on_notify(_sender, data):
-            self.notification_received.emit(bytes(data))
+        def on_notify(sender, data):
+            self.notification_received.emit(str(sender), bytes(data))
 
         return await self.ble_client.connect(address, on_notify)
 
     def _on_connect_result(self, success: bool):
         if success:
+            self.active_transport = TRANSPORT_BLE
             self._set_connected_state(True)
             if self._selected_device_info is not None:
                 self.device_summary_label.setText(
-                    f"{self._selected_device_info['name']} | {self._selected_device_info['address']}"
+                    f"BLE | {self._selected_device_info['name']} | {self._selected_device_info['address']}"
                 )
-            self.pwm_connection_label.setText("Connected. Live PWM edits can now be pushed to the device.")
-            self.device_hint_label.setText("Connected successfully. You can hide this drawer and work in the PWM tabs.")
+            self.device_hint_label.setText(
+                "Connected successfully. Refresh the Command Console GATT map to target any writable characteristic on this device."
+            )
             self.notify_log.append("[Connected to device]")
+            self.command_log.append("[Command] Connected to device")
+
+            if self.ble_client.last_warning:
+                self.notify_log.append(f"[Warning] {self.ble_client.last_warning}")
+                self.command_log.append(f"[Command][Warning] {self.ble_client.last_warning}")
+
+            self.refresh_command_characteristics()
             self._queue_auto_apply()
         else:
+            self.active_transport = None
             self._set_connected_state(False)
             self.device_hint_label.setText("Connection failed.")
             self.notify_log.append("[Connection failed]")
 
     def _on_connect_finished(self):
         self.connect_btn.setText("Connect")
-        if not self.ble_client.is_connected():
+        if not self._is_control_connected():
             self.connect_btn.setEnabled(self.devices_table.currentRow() >= 0)
 
     def _on_connect_error(self, error: str):
+        self.active_transport = None
         self._set_connected_state(False)
         self.device_hint_label.setText(f"Connection error: {error}")
         QMessageBox.critical(self, "Connection Error", f"Failed to connect: {error}")
@@ -1439,21 +2708,36 @@ class BLEControllerApp(QMainWindow):
         if self.script_running:
             self.stop_script_run()
 
-        worker = self.run_async(self.ble_client.disconnect())
-        worker.finished.connect(self._on_disconnect_finished)
-        worker.start()
+        if self._using_usb_transport():
+            self._disconnect_usb_transport()
+            self._on_disconnect_finished()
+            return
+
+        if self._using_ble_transport():
+            worker = self.run_async(self.ble_client.disconnect())
+            worker.finished.connect(self._on_disconnect_finished)
+            worker.start()
 
     def _on_disconnect_finished(self):
+        self._usb_handshake_timer.stop()
+        self._usb_handshake_retry_timer.stop()
+        self._usb_handshake_confirmed = False
+        self.active_transport = None
         self._set_connected_state(False)
         self.notify_log.append("[Disconnected from device]")
+        self.command_log.append("[Command] Disconnected from device")
 
-    def _on_notification_received(self, data: bytes):
+    def _on_notification_received(self, sender: str, data: bytes):
         hex_data = data.hex()
         dec_values = list(data)
-        self.notify_log.append(f"[Notification] {hex_data}")
-        self.raw_data_display.setText(f"Hex: {hex_data}\nDec: {dec_values}")
+        self.notify_log.append(f"[Notification][{sender}] {hex_data}")
+        self.command_log.append(f"[Command][Notify][{sender}] {self._format_payload_log(data)}")
+        self.raw_data_display.setText(f"Sender: {sender}\nHex: {hex_data}\nDec: {dec_values}")
 
     def on_toggle_device(self):
+        if not self._using_ble_transport():
+            QMessageBox.warning(self, "BLE Not Connected", "This tool sends a direct BLE write and is available only when BLE is the active transport.")
+            return
         worker = self.run_async(self.async_toggle_device())
         worker.error.connect(lambda error: self.notify_log.append(f"[Error] {error}"))
         worker.start()
@@ -1463,6 +2747,9 @@ class BLEControllerApp(QMainWindow):
         return "Toggle command sent"
 
     def on_send_custom_data(self):
+        if not self._using_ble_transport():
+            QMessageBox.warning(self, "BLE Not Connected", "Raw hex writes in this panel are available only when BLE is the active transport.")
+            return
         raw_text = self.custom_data_input.text().strip()
         if not raw_text:
             QMessageBox.warning(self, "Error", "Please enter data to send")
@@ -1488,6 +2775,9 @@ class BLEControllerApp(QMainWindow):
         return payload
 
     def on_read_value(self):
+        if not self._using_ble_transport():
+            QMessageBox.warning(self, "BLE Not Connected", "Characteristic reads in this panel are available only when BLE is the active transport.")
+            return
         worker = self.run_async(self.ble_client.read_characteristic())
         worker.result.connect(self._on_read_result)
         worker.error.connect(lambda error: self.notify_log.append(f"[Error] Failed to read: {error}"))
@@ -1506,22 +2796,121 @@ class BLEControllerApp(QMainWindow):
         self.notify_log.clear()
         self.raw_data_display.clear()
 
+    def send_usb_text_command(self, command: str):
+        if not self._using_usb_transport():
+            QMessageBox.warning(self, "USB Not Connected", "Connect over USB Serial/JTAG before sending USB commands.")
+            return
+
+        try:
+            self.serial_client.write_line(command)
+        except Exception as exc:
+            QMessageBox.critical(self, "USB Write Error", f"Failed to send USB command: {exc}")
+            return
+        self.command_log.append(f"[USB][Sent] {command}")
+
+    def on_send_usb_custom_command(self):
+        command = self.usb_command_input.text().strip()
+        if not command:
+            QMessageBox.warning(self, "Empty Command", "Enter a USB command to send.")
+            return
+        self.send_usb_text_command(command)
+        self.usb_command_input.clear()
+
+    def set_all_gpio_off(self):
+        if not self._is_control_connected():
+            QMessageBox.warning(self, "Not Connected", "Connect over BLE or USB before changing GPIO outputs.")
+            return
+
+        for pin in GPIO_OUTPUT_PINS:
+            self._set_gpio_pending_in_ui(pin, True)
+        worker = self.run_async(self.async_set_all_gpio_levels(False))
+        worker.result.connect(self._on_all_gpio_levels_result)
+        worker.error.connect(self._on_all_gpio_levels_error)
+        worker.start()
+
+    def on_gpio_level_change_requested(self, pin: int, level: bool):
+        if not self._is_control_connected():
+            self._set_gpio_level_in_ui(pin, self.gpio_levels.get(pin))
+            QMessageBox.warning(self, "Not Connected", "Connect over BLE or USB before changing GPIO outputs.")
+            return
+
+        previous_level = self.gpio_levels.get(pin)
+        self._set_gpio_pending_in_ui(pin, True)
+        worker = self.run_async(self.async_set_gpio_level(pin, level))
+        worker.result.connect(self._on_gpio_level_result)
+        worker.error.connect(
+            lambda error, target_pin=pin, prior_level=previous_level: self._on_gpio_level_error(
+                target_pin,
+                prior_level,
+                error,
+            )
+        )
+        worker.start()
+
+    async def async_set_gpio_level(self, pin: int, level: bool) -> tuple[int, bool]:
+        if self._using_usb_transport():
+            self.serial_client.write_line(f"GPIO {pin} {1 if level else 0}")
+        else:
+            payload = bytes((GPIO_CMD_TYPE, pin, 1 if level else 0))
+            await self.ble_client.write_characteristic(payload, CHAR_UUID)
+        return pin, level
+
+    async def async_set_all_gpio_levels(self, level: bool) -> list[tuple[int, bool]]:
+        results = []
+        for pin in GPIO_OUTPUT_PINS:
+            results.append(await self.async_set_gpio_level(pin, level))
+        return results
+
+    def _on_gpio_level_result(self, result: tuple[int, bool]):
+        pin, level = result
+        self._set_gpio_level_in_ui(pin, level)
+        self.gpio_log.append(f"[GPIO] GPIO{pin} -> {'ON' if level else 'OFF'} via {self._transport_display_name()}")
+
+    def _on_all_gpio_levels_result(self, results: list[tuple[int, bool]]):
+        for pin, level in results:
+            self._set_gpio_level_in_ui(pin, level)
+        self.gpio_log.append(f"[GPIO] Set {len(results)} managed pins to OFF via {self._transport_display_name()}")
+
+    def _on_gpio_level_error(self, pin: int, previous_level: Optional[bool], error: str):
+        self._set_gpio_level_in_ui(pin, previous_level)
+        self.gpio_log.append(f"[GPIO][Error] GPIO{pin}: {error}")
+
+    def _on_all_gpio_levels_error(self, error: str):
+        for pin in GPIO_OUTPUT_PINS:
+            self._set_gpio_pending_in_ui(pin, False)
+        self.gpio_log.append(f"[GPIO][Error] All OFF: {error}")
+
+    def query_usb_supported_pins(self):
+        if not self._using_usb_transport():
+            QMessageBox.warning(self, "USB Not Active", "Connect over USB Serial/JTAG before querying firmware-supported pins.")
+            return
+        self.send_usb_text_command("PINS")
+
     def on_pwm_apply(self, silent: bool = False):
         if self.script_running:
             if not silent:
                 QMessageBox.warning(self, "Script Running", "Stop the active script before applying manual PWM.")
             return
 
-        if not self.ble_client.is_connected():
+        if not self._is_control_connected():
             if not silent:
                 QMessageBox.warning(self, "Not Connected", "Please connect to device first")
+            return
+
+        if self._using_ble_transport() and not self._default_pwm_endpoint_available:
+            if not silent:
+                QMessageBox.warning(
+                    self,
+                    "PWM Endpoint Missing",
+                    "The connected device does not expose the default PWM characteristic. Use Command Console or connect to the PWM firmware.",
+                )
             return
 
         if self._apply_in_flight:
             self._apply_retry_requested = True
             return
 
-        state = self._current_pwm_state()
+        state = self._current_pwm_state(commit_pending_text=True)
         if self._state_equals(state, self.last_applied_state):
             return
 
@@ -1542,9 +2931,14 @@ class BLEControllerApp(QMainWindow):
         worker.start()
 
     async def async_apply_pwm_state(self, state: PwmState) -> PwmState:
-        for channel in state.channels:
-            payload = self.generate_pwm_command(channel.pin, state.frequency, channel.duty, channel.inverted)
-            await self.ble_client.write_pwm_command(payload)
+        if self._using_usb_transport():
+            for channel in state.channels:
+                command = f"PWM {channel.pin} {state.frequency} {channel.duty:.1f} {1 if channel.inverted else 0}"
+                self.serial_client.write_line(command)
+        else:
+            for channel in state.channels:
+                payload = self.generate_pwm_command(channel.pin, state.frequency, channel.duty, channel.inverted)
+                await self.ble_client.write_pwm_command(payload)
         return state
 
     def _on_pwm_apply_result(self, state: PwmState):
@@ -1552,7 +2946,7 @@ class BLEControllerApp(QMainWindow):
         self.last_applied_at = datetime.now()
         for channel in state.channels:
             self.pwm_log.append(
-                f"[OK] GPIO{channel.pin}: duty={channel.duty:.1f}%, polarity={'inverted' if channel.inverted else 'non-inverted'}, freq={state.frequency} Hz"
+                f"[OK][{self._transport_display_name()}] GPIO{channel.pin}: duty={channel.duty:.1f}%, polarity={'inverted' if channel.inverted else 'non-inverted'}, freq={state.frequency} Hz"
             )
 
     def _on_pwm_apply_error(self, error: str):
@@ -1658,12 +3052,18 @@ class BLEControllerApp(QMainWindow):
         return steps
 
     def add_blank_script_step(self):
-        state = self._current_pwm_state()
+        state = self._current_pwm_state(commit_pending_text=True)
         self._append_script_row(ScriptStep(SCRIPT_DEFAULT_DURATION_MS, state, ""))
         self.script_log.append("[Script] Added blank step from current PWM state")
 
     def add_current_state_script_step(self):
-        self._append_script_row(ScriptStep(SCRIPT_DEFAULT_DURATION_MS, self._current_pwm_state(), "Captured current state"))
+        self._append_script_row(
+            ScriptStep(
+                SCRIPT_DEFAULT_DURATION_MS,
+                self._current_pwm_state(commit_pending_text=True),
+                "Captured current state",
+            )
+        )
         self.script_log.append("[Script] Captured current studio state into script")
 
     def duplicate_selected_script_step(self):
@@ -1885,8 +3285,15 @@ class BLEControllerApp(QMainWindow):
     def start_script_run(self):
         if self.script_running:
             return
-        if not self.ble_client.is_connected():
+        if not self._is_control_connected():
             QMessageBox.warning(self, "Not Connected", "Connect to a device before running a script.")
+            return
+        if self._using_ble_transport() and not self._default_pwm_endpoint_available:
+            QMessageBox.warning(
+                self,
+                "PWM Endpoint Missing",
+                "The connected device does not expose the default PWM characteristic required for PWM script playback.",
+            )
             return
 
         try:

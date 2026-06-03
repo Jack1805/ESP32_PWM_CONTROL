@@ -25,10 +25,24 @@ except ImportError as exc:
     sys.exit(1)
 
 try:
+    import serial  # noqa: F401
+    print("   [OK] pyserial")
+except ImportError as exc:
+    print(f"   [FAIL] pyserial: {exc}")
+    sys.exit(1)
+
+try:
     from ble_client import BLEClient
     print("   [OK] Local BLE client module")
 except ImportError as exc:
     print(f"   [FAIL] Local BLE client module: {exc}")
+    sys.exit(1)
+
+try:
+    from serial_client import SerialClient
+    print("   [OK] Local serial client module")
+except ImportError as exc:
+    print(f"   [FAIL] Local serial client module: {exc}")
     sys.exit(1)
 
 print()
@@ -57,6 +71,15 @@ try:
     print(f"   [OK] BLE client initialized: {type(client).__name__}")
 except Exception as exc:
     print(f"   [FAIL] BLE client init failed: {exc}")
+    sys.exit(1)
+
+print()
+print("4. Testing serial client object...")
+try:
+    serial_client = SerialClient()
+    print(f"   [OK] Serial client initialized: {type(serial_client).__name__}")
+except Exception as exc:
+    print(f"   [FAIL] Serial client init failed: {exc}")
     sys.exit(1)
 
 print()

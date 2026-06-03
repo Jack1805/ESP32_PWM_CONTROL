@@ -26,6 +26,7 @@
 #include "services/gatt/ble_svc_gatt.h"
 #include "bleprph.h"
 #include "services/ans/ble_svc_ans.h"
+#include "gpio_ctl.h"
 #include "pwm_hdl.h"
 
 /*** Maximum number of characteristics with the notify flag ***/
@@ -175,6 +176,13 @@ gatt_svc_access(uint16_t conn_handle, uint16_t attr_handle,
                         MODLOG_DFLT(ERROR, "Failed to process PWM command\n");
                         return BLE_ATT_ERR_UNLIKELY;
                     }
+                } else if (data[0] == GPIO_CMD_TYPE && data_len == GPIO_CMD_LEN) {
+                    MODLOG_DFLT(INFO, "GPIO command received\n");
+                    rc = gpio_ctl_process_command(data, data_len);
+                    if (rc != 0) {
+                        MODLOG_DFLT(ERROR, "Failed to process GPIO command\n");
+                        return BLE_ATT_ERR_UNLIKELY;
+                    }
                 } else {
                     /* Regular data write */
                     rc = gatt_svr_write(ctxt->om,
@@ -288,6 +296,12 @@ gatt_svr_init(void)
     rc = pwm_hdl_init();
     if (rc != 0) {
         MODLOG_DFLT(ERROR, "Failed to initialize PWM handler\n");
+        return rc;
+    }
+
+    rc = gpio_ctl_init();
+    if (rc != 0) {
+        MODLOG_DFLT(ERROR, "Failed to initialize GPIO control\n");
         return rc;
     }
 

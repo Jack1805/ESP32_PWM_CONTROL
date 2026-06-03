@@ -27,6 +27,7 @@
 #include "console/console.h"
 #include "services/gap/ble_svc_gap.h"
 #include "bleprph.h"
+#include "usb_cmd.h"
 
 #if CONFIG_EXAMPLE_EXTENDED_ADV
 static uint8_t ext_adv_pattern_1[] = {
@@ -623,6 +624,11 @@ app_main(void)
     rc = scli_init();
     if (rc != ESP_OK) {
         ESP_LOGE(tag, "scli_init() failed");
+    }
+
+    rc = usb_cmd_init();
+    if (rc != ESP_OK) {
+        ESP_LOGE(tag, "usb_cmd_init() failed: %d", rc);
     }
 
 #if MYNEWT_VAL(BLE_EATT_CHAN_NUM) > 0

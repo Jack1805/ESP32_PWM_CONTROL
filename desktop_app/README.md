@@ -2,6 +2,23 @@
 
 This directory contains the host-side application used to scan, connect, and send PWM commands to the ESP32-C3 firmware over BLE.
 
+## Highlights
+
+- `PWM Studio` now supports per-channel `Add Current` quick presets so frequently used duty values can be recalled with one click.
+- `Auto apply after adjustments` waits for `Enter` or focus loss when you type into numeric editors, which avoids pushing half-complete values while editing.
+- Layouts are more responsive on smaller displays: button groups wrap and major panels stack vertically when the window gets narrower.
+- `Command Console` adds a dedicated tab for raw hex or UTF-8 commands, GATT characteristic browsing, and notification/read tools for the currently connected BLE device, including non-PWM ESP peripherals.
+- `GPIO Control` adds latched switch-style ON/OFF control for four managed non-PWM ESP32-C3 pins: `GPIO1`, `GPIO3`, `GPIO4`, and `GPIO10`.
+- `USB Serial/JTAG` support lets the desktop app control the ESP32-C3 through the Type-C port, alongside BLE.
+
+## ESP32-C3 USB Note
+
+The current firmware target is `ESP32-C3`.
+
+- The C3 supports `USB Serial/JTAG` over Type-C.
+- The C3 does **not** support custom USB HID device mode like `ESP32-S2/S3`.
+- Because of this hardware limitation, the desktop app uses `USB Serial/JTAG` for wired control, not HID.
+
 ## Files
 
 ```text
@@ -106,3 +123,28 @@ duration_ms,frequency_hz,duty5,invert5,duty6,invert6,duty7,invert7,note
 500,100,25.0,0,50.0,1,75.0,0,Step A
 750,120,10.0,inv,40.0,nor,90.0,inv,Step B
 ```
+
+## Command Console
+
+The app now includes a `Command Console` tab for generic BLE command work:
+
+- Refresh the connected device's GATT map.
+- Pick a writable/readable/notifiable characteristic from the discovered table.
+- Send payloads as raw hex bytes or UTF-8 text.
+- Optionally append `LF` when the target firmware expects line-based commands.
+
+## USB Control
+
+The app also supports wired control over the ESP32-C3 Type-C port:
+
+- Refresh and select a `USB Serial/JTAG` port in the connection drawer.
+- Use the same `PWM Studio` and `GPIO Control` tabs after USB connection.
+- Use the `USB Serial/JTAG Tools` section in the `Developer` tab for raw text commands such as `PING`, `PINS`, `GPIO 4 1`, or `PWM 5 100 50.0 0`.
+
+If you see `USB Handshake Failed` on a native ESP32-C3 `VID:303A PID:1001` port:
+
+- Close `ESP-IDF Monitor` and any other serial terminal on that COM port.
+- Press `EN/RESET` once or power-cycle the board so it leaves ROM download mode and boots the application.
+- Wait 2-3 seconds, then reconnect from the desktop app.
+
+If this repeats consistently on your board/driver combination, prefer BLE or an external USB-UART bridge for wired control.
